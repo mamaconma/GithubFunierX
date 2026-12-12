@@ -52,6 +52,27 @@ private struct OCRHit {
     @Published var trackedRegion: CGRect?
     @Published var textRegion: CGRect?
     @Published var scanning = false
+    @Published var resumeWanted = false
+    private var stoppingCapture = false
+    private var resumeTask: Task<Void,Never>?
+    func suspendForBackground() {
+        resumeWanted = active || starting
+        resumeTask?.cancel()
+        stop()
+    }
+    func resumeFromBackground() {
+        guard resumeWanted else { return }
+        resumeWanted = false
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor in
+            for _ in 0..<30 {
+                if Task.isCancelled { return }
+                if !stoppingCapture && !recorder.isRecording { start(); return }
+                try? await Task.sleep(nanoseconds:200_000_000)
+            }
+            status = "Hãy bấm Bật Vietsub để cấp lại quyền quay màn hình"
+        }
+    }
     @Published var overlayText = true
     @Published var audioPermission = ""
     private var pendingRegion: CGRect?
@@ -183,7 +204,7 @@ private struct OCRHit {
         }
     }
     func start() {
-        guard !active && !starting else { return }
+        guard !active && !starting && !stoppingCapture else { return }
         if !translationReady { retryTranslation(); status = "Đang chuẩn bị bộ dịch; vẫn khởi động nhận diện" }
         if mic && mode != "ocr" && AVAudioApplication.shared.recordPermission != .granted {
             AVAudioApplication.requestRecordPermission { granted in
@@ -256,7 +277,11 @@ private struct OCRHit {
         rotation?.cancel(); rotation = nil
         webPoll?.cancel(); webPoll = nil; webPollBusy = false
         request?.endAudio(); request = nil; speechTask?.cancel(); speechTask = nil
-        if recorder.isRecording { recorder.stopCapture { _ in } }
+        if recorder.isRecording || captureReady {
+            stoppingCapture = true
+            recorder.stopCapture { _ in Task { @MainActor in self.stoppingCapture = false } }
+        }
+        captureReady = false
         pending = ""; ocrBusy = false; scanning = false; subtitle = ""; textRegion = nil; clearVisuals()
         if !keepStatus { status = "Đã tắt Vietsub" }
     }
@@ -431,7 +456,8 @@ private struct OCRHit {
         }
         motionCandidate = candidate
     }
-    private func scanFrame(_ sample: CMSampleBuffer, token: Int) {
+    private var snapshotBusy = false
+    private func scanFrame(_ sample: CMSampleBuffer, token: Int, clean: Bool = false) {
         let now = Date()
         if now.timeIntervalSince(geometryTime) > 0.8 { refreshVideoRect() }
         guard let pixel = CMSampleBufferGetImageBuffer(sample), let window = web.window else { return }
@@ -448,9 +474,41 @@ private struct OCRHit {
         guard !editing, !ocrBusy, now >= nextScan else { return }
         // Capture original pixels, never our own translated text or blur patches.
         let hasOverlay = !lines.isEmpty || !subtitle.isEmpty
-        if hasOverlay {
-            if !scanning { scanning = true; scanStarted = now; return }
-            guard now.timeIntervalSince(scanStarted) >= 0.075 else { return }
+        if hasOverlay && !clean {
+            guard !snapshotBusy else { return }
+            snapshotBusy = true
+            let cfg = WKSnapshotConfiguration()
+            cfg.rect = web.bounds
+            cfg.afterScreenUpdates = false
+            web.takeSnapshot(with:cfg) { [weak self] image, _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.snapshotBusy = false
+                    guard self.active, self.run == token else { return }
+                    guard let image, let cg = image.cgImage else {
+                        self.nextScan = Date().addingTimeInterval(0.5)
+                        return
+                    }
+                    let w = Int(fw), h = Int(fh)
+                    var buffer: CVPixelBuffer?
+                    let attrs = [kCVPixelBufferCGImageCompatibilityKey:true,kCVPixelBufferCGBitmapContextCompatibilityKey:true] as CFDictionary
+                    guard CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_32BGRA,attrs,&buffer)==kCVReturnSuccess, let buffer else { return }
+                    CVPixelBufferLockBaseAddress(buffer,[])
+                    if let ctx = CGContext(data:CVPixelBufferGetBaseAddress(buffer),width:w,height:h,bitsPerComponent:8,bytesPerRow:CVPixelBufferGetBytesPerRow(buffer),space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
+                        let sx=fw/screen.width, sy=fh/screen.height
+                        ctx.draw(cg,in:CGRect(x:(webBox.minX-screen.minX)*sx,y:(screen.maxY-webBox.maxY)*sy,width:webBox.width*sx,height:webBox.height*sy))
+                    }
+                    CVPixelBufferUnlockBaseAddress(buffer,[])
+                    var format: CMVideoFormatDescription?
+                    guard CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:buffer,formatDescriptionOut:&format)==noErr,let format else { return }
+                    var timing=CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:.zero,decodeTimeStamp:.invalid)
+                    var cleanSample: CMSampleBuffer?
+                    if CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:buffer,formatDescription:format,sampleTiming:&timing,sampleBufferOut:&cleanSample)==noErr,let cleanSample {
+                        self.scanFrame(cleanSample,token:token,clean:true)
+                    }
+                }
+            }
+            return
         }
         trackMotion(pixel, webBox: webBox, screen: screen)
         let selectedRegion = region
@@ -771,7 +829,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 1.7", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 1.8", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -833,7 +891,10 @@ struct ContentView: View {
             }
         }.background(Color.black).preferredColorScheme(.dark)
         .translationTask(player.config) { session in await player.translateLoop(session) }
-        .onChange(of: phase) { _, new in if new == .background { player.stop() } }
+        .onChange(of: phase) { _, new in
+            if new == .background { player.suspendForBackground() }
+            else if new == .active { player.resumeFromBackground() }
+        }
     }
 }
 @main struct VietSubApp: App { var body: some Scene { WindowGroup { ContentView() } } }
