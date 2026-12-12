@@ -37,7 +37,12 @@ private struct OCRHit {
     @Published var starting = false
     @Published var mic = false
     @Published var showChinese = false
-    @Published var hideControls = false
+    @Published var hideControls = true
+    @Published var engine = "web"
+    private var engineSince = Date()
+    private var captureReady = false
+    private var captureFailed = false
+    private var engineEpoch = 0
     @Published var packets = 0
     @Published var frames = 0
     @Published var mode = "auto"
@@ -147,13 +152,38 @@ private struct OCRHit {
         clearText()
         videoRect = nil; detectedVideo = false; geometryTime = .distantPast; trackedRegion = nil; previousGrid = []; motionCandidate = nil
         lastOCR = .distantPast; lastWebCue = .distantPast
-        if active && speechAllowed && mode != "ocr" { beginRecognition() }
+        if active && speechAllowed && engine == "audio" { beginRecognition() }
         web.load(URLRequest(url: url))
     }
     private func clearText() { clearVisuals(); original = ""; subtitle = ""; pending = ""; lastPublished = ""; lastTranslated = ""; source = ""; textRegion = nil; pendingRegion = nil }
+    func switchEngine(_ next: String) {
+        guard engine != next else { return }
+        engine = next; engineSince = Date(); engineEpoch += 1
+        generation += 1; rotation?.cancel(); rotation = nil
+        request?.endAudio(); request = nil; speechTask?.cancel(); speechTask = nil
+        scanning = false; clearText()
+        if next == "audio" && speechAllowed && captureReady { beginRecognition() }
+        status = "Nguồn: " + (next == "web" ? "phụ đề web" : next == "ocr" ? "màn hình" : "âm thanh")
+    }
+    func changeMode(_ next: String) {
+        mode = next
+        guard active else { return }
+        switchEngine(next == "auto" ? "web" : next)
+    }
+    private func tickEngine() {
+        guard mode == "auto" else { return }
+        let elapsed = Date().timeIntervalSince(engineSince)
+        if engine == "web" && elapsed > 3 && Date().timeIntervalSince(lastWebCue)>3 && captureReady {
+            switchEngine("ocr")
+        } else if engine == "ocr" && elapsed > 6 && Date().timeIntervalSince(lastOCR)>5 && speechAllowed {
+            switchEngine("audio")
+        } else if engine == "audio" && elapsed > 8 && Date().timeIntervalSince(lastGoodSpeech)>7 {
+            switchEngine("web")
+        }
+    }
     func start() {
         guard !active && !starting else { return }
-        guard translationReady else { status = "Cần tải ngôn ngữ dịch trước"; return }
+        if !translationReady { retryTranslation(); status = "Đang chuẩn bị bộ dịch; vẫn khởi động nhận diện" }
         if mic && mode != "ocr" && AVAudioApplication.shared.recordPermission != .granted {
             AVAudioApplication.requestRecordPermission { granted in
                 Task { @MainActor in
@@ -171,33 +201,40 @@ private struct OCRHit {
             Task { @MainActor in
                 guard self.run == token else { return }
                 self.speechAllowed = auth == .authorized && self.recognizer?.isAvailable == true
-                guard self.recorder.isAvailable else { self.starting = false; self.status = "Thiết bị chưa sẵn sàng thu hình"; return }
+                self.captureReady = false; self.captureFailed = false
                 if !self.speechAllowed && self.mode == "audio" { self.starting = false; self.status = "Hãy cấp quyền Speech hoặc chọn Chữ trên phim"; return }
                 self.recorder.isMicrophoneEnabled = self.mic
                 self.packets = 0; self.frames = 0; self.speechIssue = ""; self.lastOCR = .distantPast; self.ocrTime = .distantPast; self.ocrBusy = false; self.scanning = false; self.nextScan = .distantPast
                 self.clearText()
                 self.lastHeard = Date()
                 self.active = true
-                if self.speechAllowed && self.mode != "ocr" { self.beginRecognition() }
+                self.engine = self.mode == "auto" ? "web" : self.mode; self.engineSince = Date(); self.engineEpoch += 1
                 self.lastWebCue = .distantPast; self.webCueCount = 0
                 self.speechFailures = 0; self.audioLevel = 0
                 self.webPoll?.cancel()
                 self.webPoll = Task { @MainActor in
                     while !Task.isCancelled && self.active && self.run == token {
-                        if self.mode != "audio" && !self.editing && !self.webPollBusy { self.refreshVideoRect() }
+                        self.tickEngine()
+                        if self.engine == "web" && !self.editing && !self.webPollBusy { self.refreshVideoRect() }
                         try? await Task.sleep(nanoseconds: 180_000_000)
                     }
+                }
+                guard self.recorder.isAvailable else {
+                    self.starting = false; self.captureFailed = true
+                    if self.mode == "auto" { self.status = "Chỉ dùng phụ đề web: ReplayKit không khả dụng" }
+                    else { self.stop(keepStatus:true); self.status = "ReplayKit không khả dụng" }
+                    return
                 }
                 self.recorder.startCapture(handler: { sample, type, error in
                     Task { @MainActor in
                         guard self.run == token, self.active else { return }
-                        if let error { self.status = "Lỗi thu âm: \(error.localizedDescription)"; self.stop(keepStatus: true); return }
+                        if let error { self.captureReady = false; self.captureFailed = true; if self.mode == "auto" { self.switchEngine("web"); self.status = "Capture lỗi; dùng web" } else { self.stop(keepStatus:true); self.status = error.localizedDescription }; return }
                         if type == .video {
-                            if self.mode != "audio" { self.scanFrame(sample, token: token) }
+                            if self.engine == "ocr" { self.scanFrame(sample, token: token) }
                             return
                         }
                         guard type == (self.mic ? .audioMic : .audioApp) else { return }
-                        if self.mode != "ocr" {
+                        if self.engine == "audio" {
                             self.packets += 1
                             self.request?.appendAudioSampleBuffer(sample)
                         }
@@ -206,8 +243,8 @@ private struct OCRHit {
                     Task { @MainActor in
                         guard self.run == token else { return }
                         self.starting = false
-                        if let error { self.status = "Không thu được âm thanh: \(error.localizedDescription)"; self.stop(keepStatus: true) }
-                        else { self.status = self.mode == "ocr" ? "Đang đọc chữ trên phim" : "Đang tìm lời thoại / phụ đề" }
+                        if let error { self.captureFailed = true; self.captureReady = false; if self.mode == "auto" { self.switchEngine("web"); self.status = "Capture lỗi; tiếp tục web" } else { self.stop(keepStatus:true); self.status = error.localizedDescription } }
+                        else { self.captureReady = true; if self.engine == "audio" && self.speechAllowed { self.beginRecognition() }; self.status = "Đang chạy: " + self.engine }
                     }
                 })
             }
@@ -227,7 +264,7 @@ private struct OCRHit {
         let g = generation
         rotation?.cancel()
         request?.endAudio(); speechTask?.cancel()
-        guard active, let recognizer, recognizer.isAvailable else { return }
+        guard active, engine == "audio", let recognizer, recognizer.isAvailable else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.taskHint = .dictation
@@ -246,7 +283,7 @@ private struct OCRHit {
                     if !line.isEmpty, line != self.lastPublished {
                         self.lastPublished = line
                         self.speechIssue = ""; self.speechFailures = 0; self.lastGoodSpeech = Date()
-                        if self.mode == "audio" || (Date().timeIntervalSince(self.lastOCR) > 1.2 && Date().timeIntervalSince(self.lastWebCue) > 0.8) {
+                        if self.engine == "audio" {
                             self.pendingRegion = nil
                             self.acceptLine(line, from: "âm thanh")
                         }
@@ -319,6 +356,7 @@ private struct OCRHit {
             Task { @MainActor in
                 guard let self, self.run == token, self.active else { return }
                 self.webPollBusy = false
+                guard self.engine != "audio" else { return }
                 guard let d = result as? [String: Any],
                       let x=d["x"] as? NSNumber, let y=d["y"] as? NSNumber, let w=d["w"] as? NSNumber, let h=d["h"] as? NSNumber, let vw=d["vw"] as? NSNumber, vw.doubleValue > 0 else {
                     self.videoRect = nil; self.detectedVideo = false; return
@@ -329,7 +367,7 @@ private struct OCRHit {
                 self.detectedVideo = !(self.videoRect?.isEmpty ?? true)
                 if let v = self.videoRect, !v.isNull, !v.isEmpty, self.web.bounds.width > 0, self.web.bounds.height > 0 {
                     self.trackedRegion = CGRect(x: v.minX/self.web.bounds.width, y: v.minY/self.web.bounds.height, width: v.width/self.web.bounds.width, height: v.height/self.web.bounds.height)
-                    if self.mode != "audio", !self.editing, let cue = d["cue"] as? String, !cue.isEmpty {
+                    if self.engine == "web", !self.editing, let cue = d["cue"] as? String, !cue.isEmpty {
                         let base = self.trackedRegion ?? self.region
                         var box = CGRect(x:base.minX+base.width*0.1,y:base.minY+base.height*0.85,width:base.width*0.8,height:base.height*0.12)
                         if let c = d["cueRect"] as? [String:NSNumber], let cx=c["x"],let cy=c["y"],let cw=c["w"],let ch=c["h"] {
@@ -491,7 +529,7 @@ private struct OCRHit {
             Task { @MainActor in
                 guard let self,self.run == token,self.active else { return }
                 self.ocrBusy = false
-                guard !self.editing,self.regionEpoch == epoch,self.lastScanSize == self.web.bounds.size else { return }
+                guard self.engine == "ocr", !self.editing,self.regionEpoch == epoch,self.lastScanSize == self.web.bounds.size else { return }
                 let old = self.lines
                 var updated: [OCRLine] = []
                 var used = Set<UUID>()
@@ -678,27 +716,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var phase
     @FocusState private var addressFocus: Bool
     var body: some View {
-        VStack(spacing: 0) {
-            if !player.hideControls {
-                VStack(spacing: 8) {
-                    HStack {
-                        Label("VietSub Live 1.5", systemImage: "captions.bubble.fill").font(.headline)
-                        Spacer()
-                        Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
-                    }
-                    HStack {
-                        TextField("Dán link phim", text: $player.address).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).textFieldStyle(.roundedBorder).focused($addressFocus).onSubmit { player.open(player.address); addressFocus = false }
-                        Button("Mở") { player.open(player.address); addressFocus = false }.buttonStyle(.borderedProminent)
-                    }
-                    HStack(spacing: 8) {
-                        Button("Phần 1") { player.open(Player.first) }
-                        Button("Phần 2") { player.open(Player.second) }
-                        Spacer()
-                        Button { player.web.goBack() } label: { Image(systemName: "chevron.left").frame(width: 36, height: 34) }
-                        Button { player.web.reload() } label: { Image(systemName: "arrow.clockwise").frame(width: 36, height: 34) }
-                    }.buttonStyle(.bordered)
-                }.padding(10)
-            }
+        ZStack(alignment: .top) {
             GeometryReader { geo in
                 ZStack(alignment: .bottom) {
                     Browser(web: player.web)
@@ -743,11 +761,31 @@ struct ContentView: View {
                         RegionFrame(region: player.region, size: geo.size, editing: player.editing, change: player.adjustRegion)
                     }
                     if player.hideControls {
-                        VStack { HStack { Spacer(); Button { player.hideControls = false } label: { Image(systemName: "arrow.down.right.and.arrow.up.left").padding(14).background(.black.opacity(0.8), in: Circle()) } }; Spacer() }.padding(8)
+                        VStack { HStack { Spacer(); Button { player.hideControls = false } label: { Image(systemName: "slider.horizontal.3").padding(14).background(.black.opacity(0.8), in: Circle()) } }; Spacer() }.padding(8)
                     }
                 }.clipped()
             }
             if !player.hideControls {
+                ScrollView {
+                    VStack(spacing: 0) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Label("VietSub Live 1.6", systemImage: "captions.bubble.fill").font(.headline)
+                        Spacer()
+                        Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
+                    }
+                    HStack {
+                        TextField("Dán link phim", text: $player.address).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).textFieldStyle(.roundedBorder).focused($addressFocus).onSubmit { player.open(player.address); addressFocus = false }
+                        Button("Mở") { player.open(player.address); addressFocus = false }.buttonStyle(.borderedProminent)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Phần 1") { player.open(Player.first) }
+                        Button("Phần 2") { player.open(Player.second) }
+                        Spacer()
+                        Button { player.web.goBack() } label: { Image(systemName: "chevron.left").frame(width: 36, height: 34) }
+                        Button { player.web.reload() } label: { Image(systemName: "arrow.clockwise").frame(width: 36, height: 34) }
+                    }.buttonStyle(.bordered)
+                }.padding(10)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Circle().fill(player.active ? .green : .gray).frame(width: 9, height: 9)
@@ -755,11 +793,11 @@ struct ContentView: View {
                         Spacer()
                         if player.active { Text("\(player.frames) ảnh · \(player.packets) âm").font(.caption2).foregroundStyle(.secondary) }
                     }
-                    Picker("Nguồn", selection: $player.mode) {
-                        Text("Tự động").tag("auto")
-                        Text("Chữ trên phim").tag("ocr")
+                    Picker("Nguồn", selection: Binding(get:{player.mode},set:{player.changeMode($0)})) {
+                        Text("Auto Sub").tag("auto")
+                        Text("Màn hình").tag("ocr")
                         Text("Âm thanh").tag("audio")
-                    }.pickerStyle(.segmented).disabled(player.active || player.starting)
+                    }.pickerStyle(.segmented).disabled(player.starting)
                     if player.mode != "audio" {
                         HStack {
                             Button { player.enableAuto() } label: { Label("Auto bám", systemImage: "viewfinder") }.tint(player.autoRegion ? .cyan : .gray)
@@ -785,10 +823,12 @@ struct ContentView: View {
                     }
                     if !player.audioPermission.isEmpty { Text(player.audioPermission).font(.caption2).foregroundStyle(.secondary) }
                     HStack {
-                        Button { if player.active || player.starting { player.stop() } else { player.start() } } label: { Label(player.active || player.starting ? "Tắt Vietsub" : "Bật Vietsub", systemImage: player.active ? "stop.fill" : "play.fill").frame(maxWidth: .infinity).padding(5) }.buttonStyle(.borderedProminent).tint(player.active ? .red : .blue).disabled(!player.translationReady && !player.active)
+                        Button { if player.active || player.starting { player.stop() } else { player.start() } } label: { Label(player.active || player.starting ? "Tắt Vietsub" : "Bật Vietsub", systemImage: player.active ? "stop.fill" : "play.fill").frame(maxWidth: .infinity).padding(5) }.buttonStyle(.borderedProminent).tint(player.active ? .red : .blue)
                         if !player.translationReady { Button("Tải bộ dịch") { player.retryTranslation() }.buttonStyle(.bordered) }
                     }
                 }.padding(10)
+                    }
+                }.frame(maxHeight: 420).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18)).padding(8)
             }
         }.background(Color.black).preferredColorScheme(.dark)
         .translationTask(player.config) { session in await player.translateLoop(session) }
