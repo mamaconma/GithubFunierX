@@ -45,7 +45,7 @@ private struct OCRHit {
     private var engineEpoch = 0
     @Published var packets = 0
     @Published var frames = 0
-    @Published var mode = "auto"
+    @Published var mode = "ocr"
     @Published var autoRegion = true
     @Published var editing = false
     @Published var manualRegion = CGRect(x: 0.08, y: 0.30, width: 0.84, height: 0.48)
@@ -189,7 +189,7 @@ private struct OCRHit {
     func changeMode(_ next: String) {
         mode = next
         guard active else { return }
-        switchEngine(next == "auto" ? "hybrid" : next)
+        switchEngine("ocr")
     }
     private func tickEngine() {
         if engine == "hybrid" { return }
@@ -219,18 +219,18 @@ private struct OCRHit {
         editing = false
         run += 1
         let token = run
-        SFSpeechRecognizer.requestAuthorization { auth in
+        let launch: (SFSpeechRecognizerAuthorizationStatus) -> Void = { auth in
             Task { @MainActor in
                 guard self.run == token else { return }
                 self.speechAllowed = auth == .authorized && self.recognizer?.isAvailable == true
                 self.captureReady = false; self.captureFailed = false
                 if !self.speechAllowed && self.mode == "audio" { self.starting = false; self.status = "Hãy cấp quyền Speech hoặc chọn Chữ trên phim"; return }
-                self.recorder.isMicrophoneEnabled = self.mic
+                self.recorder.isMicrophoneEnabled = false
                 self.packets = 0; self.frames = 0; self.speechIssue = ""; self.lastOCR = .distantPast; self.ocrTime = .distantPast; self.ocrBusy = false; self.scanning = false; self.nextScan = .distantPast
                 self.clearText()
                 self.lastHeard = Date()
                 self.active = true
-                self.engine = self.mode == "auto" ? "hybrid" : self.mode; self.engineSince = Date(); self.engineEpoch += 1
+                self.engine = "ocr"; self.engineSince = Date(); self.engineEpoch += 1
                 self.lastWebCue = .distantPast; self.webCueCount = 0
                 self.speechFailures = 0; self.audioLevel = 0
                 self.webPoll?.cancel()
@@ -271,6 +271,7 @@ private struct OCRHit {
                 })
             }
         }
+        launch(.denied)
     }
     func stop(keepStatus: Bool = false) {
         run += 1; generation += 1; active = false; starting = false
@@ -459,7 +460,7 @@ private struct OCRHit {
     private var snapshotBusy = false
     private func scanFrame(_ sample: CMSampleBuffer, token: Int, clean: Bool = false) {
         let now = Date()
-        if now.timeIntervalSince(geometryTime) > 0.8 { refreshVideoRect() }
+        // Screen-only OCR.
         guard let pixel = CMSampleBufferGetImageBuffer(sample), let window = web.window else { return }
         let screen = window.bounds
         guard screen.width > 0, screen.height > 0 else { return }
@@ -510,8 +511,7 @@ private struct OCRHit {
             }
             return
         }
-        trackMotion(pixel, webBox: webBox, screen: screen)
-        let selectedRegion = region
+        let selectedRegion = autoRegion ? CGRect(x:0,y:0,width:1,height:1) : region
         let local = CGRect(x: selectedRegion.minX*web.bounds.width, y: selectedRegion.minY*web.bounds.height, width: selectedRegion.width*web.bounds.width, height: selectedRegion.height*web.bounds.height)
         let crop = web.convert(local, to: window).intersection(screen)
         guard !crop.isNull, crop.width > 15, crop.height > 12 else { scanning = false; nextScan = now.addingTimeInterval(0.4); return }
@@ -760,7 +760,7 @@ struct TranslatedGlyphLine: View {
         let width = min(size.width*0.98,max(18,line.maskRect.width*size.width))
         let x = min(size.width-width/2,max(width/2,line.rect.midX*size.width))
         Text(line.vietnamese)
-            .font(.system(size:min(64,max(8,height*0.95)),weight:.semibold))
+            .font(.system(size:min(100,max(6,height*1.05)),weight:.semibold))
             .foregroundStyle(.white)
             .lineLimit(2).minimumScaleFactor(0.5)
             .shadow(color:.black,radius:0.8,x:1,y:1)
@@ -816,7 +816,7 @@ struct ContentView: View {
                             }
                         }
                     }
-                    if player.editing || (player.autoRegion && player.active && player.mode != "audio") {
+                    if player.editing {
                         RegionFrame(region: player.region, size: geo.size, editing: player.editing, change: player.adjustRegion)
                     }
                     if player.hideControls {
@@ -829,7 +829,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 2.0", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 2.1", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -852,11 +852,7 @@ struct ContentView: View {
                         Spacer()
                         if player.active { Text("\(player.frames) ảnh · \(player.packets) âm").font(.caption2).foregroundStyle(.secondary) }
                     }
-                    Picker("Nguồn", selection: Binding(get:{player.mode},set:{player.changeMode($0)})) {
-                        Text("Auto Sub").tag("auto")
-                        Text("Màn hình").tag("ocr")
-                        Text("Âm thanh").tag("audio")
-                    }.pickerStyle(.segmented).disabled(player.starting)
+                    Text("OCR toàn màn hình · Không thu âm").font(.caption)
                     if player.mode != "audio" {
                         HStack {
                             Button { player.enableAuto() } label: { Label("Auto bám", systemImage: "viewfinder") }.tint(player.autoRegion ? .cyan : .gray)
@@ -865,11 +861,6 @@ struct ContentView: View {
                             Toggle("Đè chữ", isOn: $player.overlayText).font(.caption).fixedSize()
                         }.buttonStyle(.bordered)
                     }
-                    HStack {
-                        Toggle("Micro", isOn: $player.mic).disabled(player.active || player.starting || player.mode == "ocr")
-                        Button("Quyền âm thanh") { player.requestPermissions() }.buttonStyle(.bordered)
-                        Button { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } } label: { Image(systemName: "gearshape") }
-                    }.font(.caption)
                     if player.mode != "audio" {
                         Toggle("Làm nhòe chữ gốc", isOn: $player.maskChinese).font(.caption)
                         Toggle("Bắt chữ siêu nhỏ", isOn: $player.smallText).font(.caption)
