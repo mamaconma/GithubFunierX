@@ -174,7 +174,7 @@ private struct OCRHit {
         videoRect = nil; detectedVideo = false; geometryTime = .distantPast; trackedRegion = nil; previousGrid = []; motionCandidate = nil
         lastOCR = .distantPast; lastWebCue = .distantPast
         if active && speechAllowed && engine == "audio" { beginRecognition() }
-        web.load(URLRequest(url: url))
+        web.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 60))
     }
     private func clearText() { clearVisuals(); original = ""; subtitle = ""; pending = ""; lastPublished = ""; lastTranslated = ""; source = ""; textRegion = nil; pendingRegion = nil }
     func switchEngine(_ next: String) {
@@ -472,7 +472,7 @@ private struct OCRHit {
             lastScanSize = web.bounds.size
             clearVisuals()
         }
-        guard !editing, !ocrBusy, now >= nextScan else { return }
+        guard !editing, !ocrBusy, !snapshotBusy, now >= nextScan else { return }
         // Capture original pixels, never our own translated text or blur patches.
         let hasOverlay = !lines.isEmpty || !subtitle.isEmpty
         if hasOverlay && !clean {
@@ -481,6 +481,7 @@ private struct OCRHit {
             let cfg = WKSnapshotConfiguration()
             cfg.rect = web.bounds
             cfg.afterScreenUpdates = false
+            cfg.snapshotWidth = NSNumber(value: Double(min(web.bounds.width * 2, 1600)))
             web.takeSnapshot(with:cfg) { [weak self] image, _ in
                 Task { @MainActor in
                     guard let self else { return }
@@ -496,7 +497,8 @@ private struct OCRHit {
                     guard CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_32BGRA,attrs,&buffer)==kCVReturnSuccess, let buffer else { return }
                     CVPixelBufferLockBaseAddress(buffer,[])
                     if let ctx = CGContext(data:CVPixelBufferGetBaseAddress(buffer),width:w,height:h,bitsPerComponent:8,bytesPerRow:CVPixelBufferGetBytesPerRow(buffer),space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
-                        let sx=fw/screen.width, sy=fh/screen.height
+                        let sx = fw / screen.width
+                        let sy = fh / screen.height
                         ctx.draw(cg,in:CGRect(x:(webBox.minX-screen.minX)*sx,y:(screen.maxY-webBox.maxY)*sy,width:webBox.width*sx,height:webBox.height*sy))
                     }
                     CVPixelBufferUnlockBaseAddress(buffer,[])
@@ -577,7 +579,12 @@ private struct OCRHit {
                             let blurred=img.clampedToExtent().applyingFilter("CIGaussianBlur",parameters:["inputRadius":radius]).cropped(to:mask)
                             let patch=renderer.createCGImage(blurred,from:mask)
                             let box = localBox(raw)
-                            if !hits.contains(where: { $0.rect.intersects(box) && ($0.text == t || $0.rect.intersection(box).width * $0.rect.intersection(box).height > box.width * box.height * 0.65) }) {
+                            let duplicate = hits.contains { hit in
+                                guard hit.rect.intersects(box) else { return false }
+                                let overlap = hit.rect.intersection(box)
+                                return hit.text == t || overlap.width * overlap.height > box.width * box.height * 0.65
+                            }
+                            if !duplicate {
                                 hits.append(OCRHit(angle:angle,text:t,rect:box,maskRect:localBox(mask),patch:patch))
                             }
                         }
@@ -608,7 +615,7 @@ private struct OCRHit {
                 for prior in old where !used.contains(prior.id) && Date().timeIntervalSince(prior.seen) < self.holdTime {
                     if !updated.contains(where: { $0.rect.intersects(prior.rect) }) { updated.append(prior) }
                 }
-                withAnimation(.easeOut(duration:0.18)) { self.lines = updated }
+                self.lines = updated
                 self.lastVisualFrame = Date()
                 if !hits.isEmpty {
                     self.lastOCR = Date()
@@ -647,9 +654,11 @@ private struct OCRHit {
                         guard active, run == token, regionEpoch == epoch else { continue }
                         if textCache.count > 500 { textCache.removeAll(keepingCapacity:true) }
                         for response in responses { textCache[response.sourceText] = response.targetText }
-                        for index in lines.indices {
-                            if let translated=textCache[lines[index].text] { lines[index].vietnamese=translated }
+                        var translatedLines = lines
+                        for index in translatedLines.indices {
+                            if let translated = textCache[translatedLines[index].text] { translatedLines[index].vietnamese = translated }
                         }
+                        lines = translatedLines
                                     } catch { status = "Lỗi dịch OCR: \(error.localizedDescription)" }
                 }
                 continue
@@ -829,7 +838,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 2.1", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 2.2", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
