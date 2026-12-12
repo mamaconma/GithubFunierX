@@ -53,6 +53,24 @@ private struct OCRHit {
     @Published var textRegion: CGRect?
     @Published var scanning = false
     @Published var resumeWanted = false
+    @Published var freezeFrame = true
+    private var freezeToken = 0
+    private var frozen = false
+    private func releaseFrame() {
+        guard frozen else { return }
+        frozen = false; freezeToken += 1
+        web.evaluateJavaScript("(()=>{const v=window.__vietPausedVideo;window.__vietPausedVideo=null;if(v&&v.isConnected)v.play().catch(()=>{});})()") { _,_ in }
+    }
+    private func pauseFrame() {
+        guard freezeFrame, !frozen, active else { return }
+        frozen = true; freezeToken += 1
+        let ticket = freezeToken
+        web.evaluateJavaScript("(()=>{const v=Array.from(document.querySelectorAll('video')).filter(v=>!v.paused&&!v.ended).sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];if(v){window.__vietPausedVideo=v;v.pause();}})()") { _,_ in }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds:1_000_000_000)
+            if self.freezeToken == ticket { self.releaseFrame() }
+        }
+    }
     private var stoppingCapture = false
     private var resumeTask: Task<Void,Never>?
     func suspendForBackground() {
@@ -178,6 +196,7 @@ private struct OCRHit {
     }
     private func clearText() { clearVisuals(); original = ""; subtitle = ""; pending = ""; lastPublished = ""; lastTranslated = ""; source = ""; textRegion = nil; pendingRegion = nil }
     func switchEngine(_ next: String) {
+        releaseFrame()
         guard engine != next else { return }
         engine = next; engineSince = Date(); engineEpoch += 1
         generation += 1; rotation?.cancel(); rotation = nil
@@ -273,6 +292,7 @@ private struct OCRHit {
         }
     }
     func stop(keepStatus: Bool = false) {
+        releaseFrame()
         run += 1; generation += 1; active = false; starting = false
         rotation?.cancel(); rotation = nil
         webPoll?.cancel(); webPoll = nil; webPollBusy = false
@@ -474,6 +494,7 @@ private struct OCRHit {
         guard !editing, !ocrBusy, now >= nextScan else { return }
         // Capture original pixels, never our own translated text or blur patches.
         let hasOverlay = !lines.isEmpty || !subtitle.isEmpty
+        if !clean && hasOverlay { pauseFrame() }
         if hasOverlay && !clean {
             guard !snapshotBusy else { return }
             snapshotBusy = true
@@ -610,6 +631,7 @@ private struct OCRHit {
                 }
                 withAnimation(.easeOut(duration:0.18)) { self.lines = updated }
                 self.lastVisualFrame = Date()
+                if updated.allSatisfy({ !$0.vietnamese.isEmpty }) { self.releaseFrame() }
                 if !hits.isEmpty {
                     self.lastOCR = Date()
                     self.lastHeard = Date()
@@ -650,7 +672,8 @@ private struct OCRHit {
                         for index in lines.indices {
                             if let translated=textCache[lines[index].text] { lines[index].vietnamese=translated }
                         }
-                    } catch { status = "Lỗi dịch OCR: \(error.localizedDescription)" }
+                        releaseFrame()
+                    } catch { releaseFrame(); status = "Lỗi dịch OCR: \(error.localizedDescription)" }
                 }
                 continue
             }
@@ -829,7 +852,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 1.8", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 1.9", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -873,6 +896,7 @@ struct ContentView: View {
                     if player.mode != "audio" {
                         Toggle("Làm nhòe chữ gốc", isOn: $player.maskChinese).font(.caption)
                         Toggle("Bắt chữ siêu nhỏ", isOn: $player.smallText).font(.caption)
+                        Toggle("Đứng hình khi xử lý (tối đa 1s)", isOn: $player.freezeFrame).font(.caption)
                         Toggle("Chữ xoay / dọc", isOn: $player.rotatedText).font(.caption)
                         HStack { Text("Giữ chữ").font(.caption); Slider(value:$player.holdTime,in:0.4...1.8); Text(String(format:"%.1fs",player.holdTime)).font(.caption) }
                         if player.maskChinese {
