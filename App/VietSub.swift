@@ -342,7 +342,7 @@ import CoreImage
             Task { @MainActor in
                 guard let self, self.run == token, self.active else { return }
                 self.ocrBusy = false
-                guard !self.editing, self.region.intersects(selectedRegion) else { return }
+                guard !self.editing, self.region.intersects(selectedRegion) && (self.autoRegion || self.region == selectedRegion) else { return }
                 if !line.isEmpty, let b = found {
                     let absolute = CGRect(x: b.minX*screen.width+screen.minX, y: (1-b.maxY)*screen.height+screen.minY, width: b.width*screen.width, height: b.height*screen.height)
                     let normalized = CGRect(x: (absolute.minX-webBox.minX)/webBox.width, y: (absolute.minY-webBox.minY)/webBox.height, width: absolute.width/webBox.width, height: absolute.height/webBox.height).intersection(selectedRegion)
@@ -496,7 +496,7 @@ struct ContentView: View {
                                 .multilineTextAlignment(.center).foregroundStyle(.white)
                                 .lineLimit(3).minimumScaleFactor(0.65)
                                 .padding(.horizontal,5).padding(.vertical,3)
-                                .frame(width: width, minHeight: max(20,r.height*geo.size.height+5))
+                                .frame(width: width).frame(minHeight: max(20,r.height*geo.size.height+5))
                                 .background(Color.black.opacity(0.94),in: RoundedRectangle(cornerRadius: 4))
                                 .position(x: min(geo.size.width-width/2,max(width/2,r.midX*geo.size.width)), y: r.midY*geo.size.height)
                                 .allowsHitTesting(false)
