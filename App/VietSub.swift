@@ -567,7 +567,7 @@ private struct OCRHit {
                             let back = rotatedBox.applying(transform.inverted())
                             let raw = CGRect(x:area.minX+back.minX/factor,y:area.minY+back.minY/factor,width:back.width/factor,height:back.height/factor).intersection(area)
                             guard !raw.isEmpty else { continue }
-                            let pad=max(2,raw.height*0.19)
+                            let pad = max(1,min(4,min(raw.width,raw.height)*0.07))
                             let mask=raw.insetBy(dx:-pad,dy:-pad).integral.intersection(area)
                             guard !mask.isNull,mask.width>0,mask.height>0 else { continue }
                             func localBox(_ p:CGRect)->CGRect {
@@ -577,7 +577,7 @@ private struct OCRHit {
                                 let h=p.height/eh*screen.height
                                 return CGRect(x:(x-webBox.minX)/webBox.width,y:(y-webBox.minY)/webBox.height,width:w/webBox.width,height:h/webBox.height)
                             }
-                            let radius=max(4,min(80,raw.height*0.48*strength))
+                            let radius = max(2,min(12,min(raw.width,raw.height)*0.22*strength))
                             let blurred=img.clampedToExtent().applyingFilter("CIGaussianBlur",parameters:["inputRadius":radius]).cropped(to:mask)
                             let patch=renderer.createCGImage(blurred,from:mask)
                             let box = localBox(raw)
@@ -587,7 +587,7 @@ private struct OCRHit {
                                 return hit.text == t || overlap.width * overlap.height > box.width * box.height * 0.65
                             }
                             if !duplicate {
-                                hits.append(OCRHit(angle:angle,text:t,rect:box,maskRect:localBox(mask),patch:patch))
+                                hits.append(OCRHit(angle:-angle,text:t,rect:box,maskRect:localBox(mask),patch:patch))
                             }
                         }
                     }
@@ -665,17 +665,18 @@ private struct OCRHit {
                     let epoch = regionEpoch
                     do {
                         let requests = needed.map { TranslationSession.Request(sourceText:$0,clientIdentifier:$0) }
-                        for try await response in session.translate(batch: requests) {
+                        for request in requests {
+                        let response = try await session.translate(request.sourceText)
                         guard active, run == token, regionEpoch == epoch else { break }
                         textCache[response.sourceText] = response.targetText
                         var partial = lines
                         for index in partial.indices where partial[index].text == response.sourceText { partial[index].vietnamese = response.targetText }
                         lines = partial
                         }
-                        let responses: [TranslationSession.Response] = []
+
                         guard active, run == token, regionEpoch == epoch else { continue }
                         if textCache.count > 5000 { textCache = textCache.filter { entry in lines.contains { $0.text == entry.key } } }
-                        for response in responses { textCache[response.sourceText] = response.targetText }
+
                         var translatedLines = lines
                         for index in translatedLines.indices {
                             if let translated = textCache[translatedLines[index].text] { translatedLines[index].vietnamese = translated }
@@ -882,7 +883,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 2.4", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 2.5", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
