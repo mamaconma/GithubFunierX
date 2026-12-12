@@ -835,10 +835,11 @@ struct ContentView: View {
                                         .offset(y:-max(32,line.rect.height*geo.size.height*2.5))
                                 }
                             }
-                            ForEach(player.lines) { line in
+                            ForEach(player.lines, id: \.id) { (line: OCRLine) in
+                                ZStack {
                                 if player.overlayText {
                                     if !player.scanning, player.maskChinese, !line.vietnamese.isEmpty, let patch = line.patch {
-                                        Image(decorative:patch,scale:1,orientation:.up)
+                                        Image(decorative: patch, scale: 1, orientation: .up)
                                             .resizable()
                                             .frame(width:max(1,line.maskRect.width*geo.size.width),height:max(1,line.maskRect.height*geo.size.height))
                                             .position(x:line.maskRect.midX*geo.size.width,y:line.maskRect.midY*geo.size.height)
