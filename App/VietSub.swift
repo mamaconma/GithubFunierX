@@ -613,7 +613,7 @@ private struct OCRHit {
                     updated.append(OCRLine(id:id,text:hit.text,rect:hit.rect,maskRect:hit.maskRect,patch:hit.patch,vietnamese:translated,seen:Date(),angle:hit.angle))
                 }
                 for prior in old where !used.contains(prior.id) && Date().timeIntervalSince(prior.seen) < self.holdTime {
-                    if !updated.contains(where: { $0.rect.intersects(prior.rect) }) { updated.append(prior) }
+                    if !prior.vietnamese.isEmpty { updated.append(prior) }
                 }
                 self.lines = updated
                 self.lastVisualFrame = Date()
@@ -764,19 +764,28 @@ struct RegionFrame: View {
 struct TranslatedGlyphLine: View {
     let line: OCRLine
     let size: CGSize
+    let offsetY: CGFloat
     var body: some View {
         let vertical = abs(line.angle) == 90
-        let height = max(8,(vertical ? line.rect.width*size.width : line.rect.height*size.height))
-        let width = max(8,vertical ? line.maskRect.height*size.height : line.maskRect.width*size.width)
+        let height = max(8, vertical ? line.rect.width*size.width : line.rect.height*size.height)
+        let fontSize = min(100,max(6,height*0.90))
+        let font = UIFont.systemFont(ofSize:fontSize,weight:.semibold)
+        let measured = (line.vietnamese as NSString).size(withAttributes:[.font:font]).width
+        let available = max(8,(vertical ? size.height : size.width)-16)
+        let original = vertical ? line.maskRect.height*size.height : line.maskRect.width*size.width
+        let width = min(available,max(original,measured+8))
+        let x = vertical ? line.rect.midX*size.width : min(size.width-width/2,max(width/2,line.rect.midX*size.width))
         Text(line.vietnamese)
-            .font(.system(size:min(100,max(6,height*0.90)),weight:.semibold))
+            .font(.system(size:fontSize,weight:.semibold))
             .foregroundStyle(.white)
-            .lineLimit(1).minimumScaleFactor(0.65).allowsTightening(true)
+            .multilineTextAlignment(.center)
+            .lineLimit(nil)
+            .fixedSize(horizontal:false,vertical:true)
             .shadow(color:.black,radius:0.8,x:1,y:1)
             .shadow(color:.black,radius:0.8,x:-1,y:-1)
             .frame(width:width)
             .rotationEffect(.degrees(line.angle))
-            .position(x:line.rect.midX*size.width,y:line.rect.midY*size.height)
+            .position(x:x,y:max(height/2,line.rect.midY*size.height-offsetY))
             .allowsHitTesting(false)
     }
 }
@@ -784,6 +793,15 @@ struct ContentView: View {
     @StateObject private var player = Player()
     @Environment(\.scenePhase) private var phase
     @FocusState private var addressFocus: Bool
+    private func stackOffset(_ line: OCRLine, size: CGSize) -> CGFloat {
+        let newer = player.lines.filter { $0.id != line.id && !$0.vietnamese.isEmpty && $0.seen > line.seen && $0.rect.intersects(line.rect) }
+        return newer.reduce(CGFloat.zero) { total, next in
+            let h = max(8,next.rect.height*size.height)
+            let font = UIFont.systemFont(ofSize:min(100,max(6,h*0.90)),weight:.semibold)
+            let bounds = (next.vietnamese as NSString).boundingRect(with:CGSize(width:max(8,size.width-16),height:10000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font],context:nil)
+            return total + max(h,bounds.height)+4
+        }
+    }
     var body: some View {
         ZStack(alignment: .top) {
             GeometryReader { geo in
@@ -801,7 +819,7 @@ struct ContentView: View {
                                             .allowsHitTesting(false)
                                     }
                                     if !player.scanning && !line.vietnamese.isEmpty {
-                                        TranslatedGlyphLine(line:line,size:geo.size)
+                                        TranslatedGlyphLine(line:line,size:geo.size,offsetY:stackOffset(line, size:geo.size))
                                     }
                                 }
                             }
@@ -839,7 +857,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 2.3", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 2.4", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
