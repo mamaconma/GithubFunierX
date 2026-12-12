@@ -1,0 +1,25 @@
+name: VietSubLive
+options:
+  deploymentTarget:
+    iOS: '18.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    MARKETING_VERSION: '1.0'
+    CURRENT_PROJECT_VERSION: '1'
+    TARGETED_DEVICE_FAMILY: '1,2'
+targets:
+  VietSubLive:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.vietsublive.player
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: VietSub Live
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 'Nhận diện lời thoại tiếng Trung để tạo phụ đề tiếng Việt.'
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: 'Chỉ dùng micro khi bạn chủ động chọn chế độ nghe micro.'
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+    scheme: {}
