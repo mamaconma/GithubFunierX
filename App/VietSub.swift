@@ -162,15 +162,16 @@ private struct OCRHit {
         generation += 1; rotation?.cancel(); rotation = nil
         request?.endAudio(); request = nil; speechTask?.cancel(); speechTask = nil
         scanning = false; clearText()
-        if next == "audio" && speechAllowed && captureReady { beginRecognition() }
+        if (next == "audio" || next == "hybrid") && speechAllowed && captureReady { beginRecognition() }
         status = "Nguồn: " + (next == "web" ? "phụ đề web" : next == "ocr" ? "màn hình" : "âm thanh")
     }
     func changeMode(_ next: String) {
         mode = next
         guard active else { return }
-        switchEngine(next == "auto" ? "web" : next)
+        switchEngine(next == "auto" ? "hybrid" : next)
     }
     private func tickEngine() {
+        if engine == "hybrid" { return }
         guard mode == "auto" else { return }
         let elapsed = Date().timeIntervalSince(engineSince)
         if engine == "web" && elapsed > 3 && Date().timeIntervalSince(lastWebCue)>3 && captureReady {
@@ -208,14 +209,14 @@ private struct OCRHit {
                 self.clearText()
                 self.lastHeard = Date()
                 self.active = true
-                self.engine = self.mode == "auto" ? "web" : self.mode; self.engineSince = Date(); self.engineEpoch += 1
+                self.engine = self.mode == "auto" ? "hybrid" : self.mode; self.engineSince = Date(); self.engineEpoch += 1
                 self.lastWebCue = .distantPast; self.webCueCount = 0
                 self.speechFailures = 0; self.audioLevel = 0
                 self.webPoll?.cancel()
                 self.webPoll = Task { @MainActor in
                     while !Task.isCancelled && self.active && self.run == token {
                         self.tickEngine()
-                        if self.engine == "web" && !self.editing && !self.webPollBusy { self.refreshVideoRect() }
+                        if (self.engine == "web" || self.engine == "hybrid") && !self.editing && !self.webPollBusy { self.refreshVideoRect() }
                         try? await Task.sleep(nanoseconds: 180_000_000)
                     }
                 }
@@ -230,11 +231,11 @@ private struct OCRHit {
                         guard self.run == token, self.active else { return }
                         if let error { self.captureReady = false; self.captureFailed = true; if self.mode == "auto" { self.switchEngine("web"); self.status = "Capture lỗi; dùng web" } else { self.stop(keepStatus:true); self.status = error.localizedDescription }; return }
                         if type == .video {
-                            if self.engine == "ocr" { self.scanFrame(sample, token: token) }
+                            if self.engine == "ocr" || self.engine == "hybrid" { self.scanFrame(sample, token: token) }
                             return
                         }
                         guard type == (self.mic ? .audioMic : .audioApp) else { return }
-                        if self.engine == "audio" {
+                        if self.engine == "audio" || self.engine == "hybrid" {
                             self.packets += 1
                             self.request?.appendAudioSampleBuffer(sample)
                         }
@@ -244,7 +245,7 @@ private struct OCRHit {
                         guard self.run == token else { return }
                         self.starting = false
                         if let error { self.captureFailed = true; self.captureReady = false; if self.mode == "auto" { self.switchEngine("web"); self.status = "Capture lỗi; tiếp tục web" } else { self.stop(keepStatus:true); self.status = error.localizedDescription } }
-                        else { self.captureReady = true; if self.engine == "audio" && self.speechAllowed { self.beginRecognition() }; self.status = "Đang chạy: " + self.engine }
+                        else { self.captureReady = true; if (self.engine == "audio" || self.engine == "hybrid") && self.speechAllowed { self.beginRecognition() }; self.status = "Đang chạy: " + self.engine }
                     }
                 })
             }
@@ -264,7 +265,7 @@ private struct OCRHit {
         let g = generation
         rotation?.cancel()
         request?.endAudio(); speechTask?.cancel()
-        guard active, engine == "audio", let recognizer, recognizer.isAvailable else { return }
+        guard active, (engine == "audio" || engine == "hybrid"), let recognizer, recognizer.isAvailable else { return }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.taskHint = .dictation
@@ -283,7 +284,7 @@ private struct OCRHit {
                     if !line.isEmpty, line != self.lastPublished {
                         self.lastPublished = line
                         self.speechIssue = ""; self.speechFailures = 0; self.lastGoodSpeech = Date()
-                        if self.engine == "audio" {
+                        if self.engine == "audio" || (self.engine == "hybrid" && Date().timeIntervalSince(self.lastOCR)>1.5 && Date().timeIntervalSince(self.lastWebCue)>1.0) {
                             self.pendingRegion = nil
                             self.acceptLine(line, from: "âm thanh")
                         }
@@ -367,7 +368,7 @@ private struct OCRHit {
                 self.detectedVideo = !(self.videoRect?.isEmpty ?? true)
                 if let v = self.videoRect, !v.isNull, !v.isEmpty, self.web.bounds.width > 0, self.web.bounds.height > 0 {
                     self.trackedRegion = CGRect(x: v.minX/self.web.bounds.width, y: v.minY/self.web.bounds.height, width: v.width/self.web.bounds.width, height: v.height/self.web.bounds.height)
-                    if self.engine == "web", !self.editing, let cue = d["cue"] as? String, !cue.isEmpty {
+                    if (self.engine == "web" || self.engine == "hybrid"), !self.editing, let cue = d["cue"] as? String, !cue.isEmpty {
                         let base = self.trackedRegion ?? self.region
                         var box = CGRect(x:base.minX+base.width*0.1,y:base.minY+base.height*0.85,width:base.width*0.8,height:base.height*0.12)
                         if let c = d["cueRect"] as? [String:NSNumber], let cx=c["x"],let cy=c["y"],let cw=c["w"],let ch=c["h"] {
@@ -529,7 +530,7 @@ private struct OCRHit {
             Task { @MainActor in
                 guard let self,self.run == token,self.active else { return }
                 self.ocrBusy = false
-                guard self.engine == "ocr", !self.editing,self.regionEpoch == epoch,self.lastScanSize == self.web.bounds.size else { return }
+                guard (self.engine == "ocr" || self.engine == "hybrid"), !self.editing,self.regionEpoch == epoch,self.lastScanSize == self.web.bounds.size else { return }
                 let old = self.lines
                 var updated: [OCRLine] = []
                 var used = Set<UUID>()
@@ -551,7 +552,7 @@ private struct OCRHit {
                 }
                 withAnimation(.easeOut(duration:0.18)) { self.lines = updated }
                 self.lastVisualFrame = Date()
-                if !updated.isEmpty {
+                if !hits.isEmpty {
                     self.lastOCR = Date()
                     self.lastHeard = Date()
                     self.status = "OCR: \(updated.count) dòng đang hiện"
@@ -577,7 +578,7 @@ private struct OCRHit {
             guard !Task.isCancelled else { break }
             guard active else { continue }
             if !lines.isEmpty && Date().timeIntervalSince(lastVisualFrame) > 2.0 { withAnimation(.easeOut(duration:0.18)) { lines = [] } }
-            if !lines.isEmpty {
+            if !lines.isEmpty && !(engine == "hybrid" && Date().timeIntervalSince(lastWebCue)<0.6 && source == "phụ đề web") {
                 let needed = Array(Set(lines.filter { $0.vietnamese.isEmpty }.map(\.text)))
                 if !needed.isEmpty {
                     let token = run
@@ -617,7 +618,7 @@ private struct OCRHit {
                     textCache[text] = translated
                 }
                 guard active, token == run else { continue }
-                guard text == pending, lines.isEmpty else { continue }
+                guard text == pending, (lines.isEmpty || (engine == "hybrid" && from == "phụ đề web")) else { continue }
                 subtitle = translated
                 textRegion = targetRegion
                 lastTranslated = text
@@ -770,7 +771,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 1.6", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 1.7", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
