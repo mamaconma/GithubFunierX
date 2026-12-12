@@ -16,8 +16,11 @@ struct OCRLine: Identifiable {
     let maskRect: CGRect
     let patch: CGImage?
     var vietnamese: String
+    var seen: Date = Date()
+    var angle: Double = 0
 }
 private struct OCRHit {
+    var angle: Double = 0
     let text: String
     let rect: CGRect
     let maskRect: CGRect
@@ -52,6 +55,9 @@ private struct OCRHit {
     @Published var webCueCount = 0
     @Published var maskChinese = true
     @Published var smallText = true
+    @Published var holdTime = 0.85
+    @Published var rotatedText = true
+    private var scanPass = 0
     @Published var blurStrength: Double = 1.0
     @Published var lines: [OCRLine] = []
     private var lastVisualFrame = Date.distantPast
@@ -415,6 +421,8 @@ private struct OCRHit {
         let roi = CGRect(x:(crop.minX-screen.minX)/screen.width, y:1-(crop.maxY-screen.minY)/screen.height, width:crop.width/screen.width,height:crop.height/screen.height)
         let epoch = regionEpoch
         let detailed = smallText
+        scanPass += 1
+        let angles: [Double] = rotatedText ? [0, [90.0, -90.0, 180.0, 30.0, -30.0, 45.0, -45.0][scanPass % 7]] : [0]
         let strength = CGFloat(blurStrength)
         let renderer = renderContext
         ocrBusy = true; ocrTime = now; frames += 1
@@ -439,7 +447,11 @@ private struct OCRHit {
                 req.usesLanguageCorrection = false
                 req.minimumTextHeight = detailed ? 0.001 : 0.004
                 do {
-                    if let cg = renderer.createCGImage(enlarged,from:enlarged.extent.integral) {
+                    for angle in angles {
+                    let transform = CGAffineTransform(rotationAngle: CGFloat(angle * .pi / 180))
+                    let rotated = enlarged.transformed(by: transform)
+                    let extent = rotated.extent.integral
+                    if let cg = renderer.createCGImage(rotated,from:extent) {
                         try VNImageRequestHandler(cgImage:cg,orientation:.up,options:[:]).perform([req])
                         for obs in req.results ?? [] {
                             guard let c=obs.topCandidates(1).first, c.confidence >= 0.12 else { continue }
@@ -450,7 +462,10 @@ private struct OCRHit {
                             }
                             guard han, !t.isEmpty else { continue }
                             let b=obs.boundingBox
-                            let raw=CGRect(x:area.minX+b.minX*area.width,y:area.minY+b.minY*area.height,width:b.width*area.width,height:b.height*area.height)
+                            let rotatedBox = CGRect(x:extent.minX+b.minX*extent.width,y:extent.minY+b.minY*extent.height,width:b.width*extent.width,height:b.height*extent.height)
+                            let back = rotatedBox.applying(transform.inverted())
+                            let raw = CGRect(x:area.minX+back.minX/factor,y:area.minY+back.minY/factor,width:back.width/factor,height:back.height/factor).intersection(area)
+                            guard !raw.isEmpty else { continue }
                             let pad=max(2,raw.height*0.19)
                             let mask=raw.insetBy(dx:-pad,dy:-pad).integral.intersection(area)
                             guard !mask.isNull,mask.width>0,mask.height>0 else { continue }
@@ -464,8 +479,12 @@ private struct OCRHit {
                             let radius=max(4,min(80,raw.height*0.48*strength))
                             let blurred=img.clampedToExtent().applyingFilter("CIGaussianBlur",parameters:["inputRadius":radius]).cropped(to:mask)
                             let patch=renderer.createCGImage(blurred,from:mask)
-                            hits.append(OCRHit(text:t,rect:localBox(raw),maskRect:localBox(mask),patch:patch))
+                            let box = localBox(raw)
+                            if !hits.contains(where: { $0.rect.intersects(box) && ($0.text == t || $0.rect.intersection(box).width * $0.rect.intersection(box).height > box.width * box.height * 0.65) }) {
+                                hits.append(OCRHit(angle:angle,text:t,rect:box,maskRect:localBox(mask),patch:patch))
+                            }
                         }
+                    }
                     }
                 } catch {}
             }
@@ -487,9 +506,12 @@ private struct OCRHit {
                     let id=previous?.id ?? UUID()
                     used.insert(id)
                     let translated=self.textCache[hit.text] ?? previous?.vietnamese ?? ""
-                    updated.append(OCRLine(id:id,text:hit.text,rect:hit.rect,maskRect:hit.maskRect,patch:hit.patch,vietnamese:translated))
+                    updated.append(OCRLine(id:id,text:hit.text,rect:hit.rect,maskRect:hit.maskRect,patch:hit.patch,vietnamese:translated,seen:Date(),angle:hit.angle))
                 }
-                self.lines = updated
+                for prior in old where !used.contains(prior.id) && Date().timeIntervalSince(prior.seen) < self.holdTime {
+                    if !updated.contains(where: { $0.rect.intersects(prior.rect) }) { updated.append(prior) }
+                }
+                withAnimation(.easeOut(duration:0.18)) { self.lines = updated }
                 self.lastVisualFrame = Date()
                 if !updated.isEmpty {
                     self.lastOCR = Date()
@@ -516,7 +538,7 @@ private struct OCRHit {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { break }
             guard active else { continue }
-            if !lines.isEmpty && Date().timeIntervalSince(lastVisualFrame) > 1.4 { lines = [] }
+            if !lines.isEmpty && Date().timeIntervalSince(lastVisualFrame) > 2.0 { withAnimation(.easeOut(duration:0.18)) { lines = [] } }
             if !lines.isEmpty {
                 let needed = Array(Set(lines.filter { $0.vietnamese.isEmpty }.map(\.text)))
                 if !needed.isEmpty {
@@ -641,9 +663,9 @@ struct TranslatedGlyphLine: View {
         let width = min(size.width*0.98,max(18,line.maskRect.width*size.width))
         let x = min(size.width-width/2,max(width/2,line.rect.midX*size.width))
         Text(line.vietnamese)
-            .font(.system(size:min(32,max(8,height*0.82)),weight:.semibold))
+            .font(.system(size:min(64,max(8,height*0.95)),weight:.semibold))
             .foregroundStyle(.white)
-            .lineLimit(1).minimumScaleFactor(0.35)
+            .lineLimit(2).minimumScaleFactor(0.5)
             .shadow(color:.black,radius:0.8,x:1,y:1)
             .shadow(color:.black,radius:0.8,x:-1,y:-1)
             .frame(width:width)
@@ -660,7 +682,7 @@ struct ContentView: View {
             if !player.hideControls {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 1.4", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 1.5", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -680,28 +702,28 @@ struct ContentView: View {
             GeometryReader { geo in
                 ZStack(alignment: .bottom) {
                     Browser(web: player.web)
-                    if !player.scanning && !player.editing {
+                    if !player.editing {
                         if !player.lines.isEmpty {
                             ForEach(player.lines) { line in
                                 if player.overlayText {
-                                    if player.maskChinese, let patch = line.patch {
+                                    if !player.scanning, player.maskChinese, let patch = line.patch {
                                         Image(decorative:patch,scale:1,orientation:.up)
                                             .resizable()
                                             .frame(width:max(1,line.maskRect.width*geo.size.width),height:max(1,line.maskRect.height*geo.size.height))
                                             .position(x:line.maskRect.midX*geo.size.width,y:line.maskRect.midY*geo.size.height)
                                             .allowsHitTesting(false)
                                     }
-                                    if !line.vietnamese.isEmpty {
+                                    if !player.scanning && !line.vietnamese.isEmpty {
                                         TranslatedGlyphLine(line:line,size:geo.size)
                                     }
                                 }
                             }
-                            if !player.overlayText {
+                            if !player.scanning && !player.overlayText {
                                 Text(player.lines.map(\.vietnamese).filter{ !$0.isEmpty }.joined(separator:"\n"))
                                     .font(.system(size:19,weight:.semibold)).foregroundStyle(.white)
                                     .shadow(color:.black,radius:2,x:1,y:1).padding(12).allowsHitTesting(false)
                             }
-                        } else if !player.subtitle.isEmpty {
+                        } else if !player.scanning && !player.subtitle.isEmpty {
                             if player.overlayText, let r = player.textRegion {
                                 let width = min(geo.size.width*0.96,max(r.width*geo.size.width,geo.size.width*0.28))
                                 Text(player.subtitle).font(.system(size:min(23,max(11,r.height*geo.size.height*0.78)),weight:.semibold))
@@ -754,6 +776,8 @@ struct ContentView: View {
                     if player.mode != "audio" {
                         Toggle("Làm nhòe chữ gốc", isOn: $player.maskChinese).font(.caption)
                         Toggle("Bắt chữ siêu nhỏ", isOn: $player.smallText).font(.caption)
+                        Toggle("Chữ xoay / dọc", isOn: $player.rotatedText).font(.caption)
+                        HStack { Text("Giữ chữ").font(.caption); Slider(value:$player.holdTime,in:0.4...1.8); Text(String(format:"%.1fs",player.holdTime)).font(.caption) }
                         if player.maskChinese {
                             HStack { Text("Độ nhòe").font(.caption); Slider(value:$player.blurStrength,in:0.6...2.0) }
                         }
