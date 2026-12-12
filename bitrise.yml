@@ -1,0 +1,25 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+workflows:
+  build_ipa:
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: Build unsigned VietSub IPA
+        inputs:
+        - content: |-
+            #!/bin/bash
+            set -euo pipefail
+            cd "$BITRISE_SOURCE_DIR"
+            command -v xcodegen >/dev/null || brew install xcodegen
+            xcodegen generate
+            mkdir -p "$BITRISE_DEPLOY_DIR"
+            xcodebuild -project VietSubLive.xcodeproj -scheme VietSubLive -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee "$BITRISE_DEPLOY_DIR/build.log"
+            mkdir -p output/Payload
+            cp -R build/Build/Products/Release-iphoneos/VietSubLive.app output/Payload/
+            cd output
+            zip -qry VietSubLive-unsigned.ipa Payload
+            unzip -t VietSubLive-unsigned.ipa
+            zip -q "$BITRISE_DEPLOY_DIR/VietSubLive-unsigned.zip" VietSubLive-unsigned.ipa
+    - deploy-to-bitrise-io@2: {}
