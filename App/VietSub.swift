@@ -654,13 +654,25 @@ private struct OCRHit {
             if !previousLines.isEmpty && Date() >= previousUntil { previousLines = [] }
             // Only completed OCR observations expire visible lines.
             if !lines.isEmpty && !(engine == "hybrid" && Date().timeIntervalSince(lastWebCue)<0.6 && source == "phụ đề web") {
-                let needed = Array(Set(lines.filter { $0.vietnamese.isEmpty }.map(\.text)))
+                let ordered = lines.filter { $0.vietnamese.isEmpty }.sorted { a,b in
+                    if abs(a.rect.midY-b.rect.midY) > 0.035 { return a.rect.midY < b.rect.midY }
+                    return a.rect.minX < b.rect.minX
+                }
+                var unique = Set<String>()
+                let needed = ordered.map(\.text).filter { unique.insert($0).inserted }
                 if !needed.isEmpty {
                     let token = run
                     let epoch = regionEpoch
                     do {
                         let requests = needed.map { TranslationSession.Request(sourceText:$0,clientIdentifier:$0) }
-                        let responses = try await session.translations(from:requests)
+                        for try await response in session.translate(batch: requests) {
+                        guard active, run == token, regionEpoch == epoch else { break }
+                        textCache[response.sourceText] = response.targetText
+                        var partial = lines
+                        for index in partial.indices where partial[index].text == response.sourceText { partial[index].vietnamese = response.targetText }
+                        lines = partial
+                        }
+                        let responses: [TranslationSession.Response] = []
                         guard active, run == token, regionEpoch == epoch else { continue }
                         if textCache.count > 5000 { textCache = textCache.filter { entry in lines.contains { $0.text == entry.key } } }
                         for response in responses { textCache[response.sourceText] = response.targetText }
