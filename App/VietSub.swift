@@ -33,6 +33,16 @@ import CoreImage
     @Published var overlayText = true
     @Published var audioPermission = ""
     private var pendingRegion: CGRect?
+    private var lastWebCue = Date.distantPast
+    private var webPollBusy = false
+    @Published var webCueCount = 0
+    @Published var maskChinese = true
+    @Published var audioLevel = 0
+    private var lastAudioMeter = Date.distantPast
+    private var lastGoodSpeech = Date.distantPast
+    private var speechFailures = 0
+    private var webPoll: Task<Void, Never>?
+    private var textCache: [String:String] = [:]
     private var previousGrid: [UInt8] = []
     private var motionCandidate: CGRect?
     private var motionTime = Date.distantPast
@@ -104,7 +114,7 @@ import CoreImage
         address = url.absoluteString
         clearText()
         videoRect = nil; detectedVideo = false; geometryTime = .distantPast; trackedRegion = nil; previousGrid = []; motionCandidate = nil
-        lastOCR = .distantPast
+        lastOCR = .distantPast; lastWebCue = .distantPast
         if active && speechAllowed && mode != "ocr" { beginRecognition() }
         web.load(URLRequest(url: url))
     }
@@ -137,7 +147,15 @@ import CoreImage
                 self.lastHeard = Date()
                 self.active = true
                 if self.speechAllowed && self.mode != "ocr" { self.beginRecognition() }
-                self.refreshVideoRect()
+                self.lastWebCue = .distantPast; self.webCueCount = 0
+                self.speechFailures = 0; self.audioLevel = 0
+                self.webPoll?.cancel()
+                self.webPoll = Task { @MainActor in
+                    while !Task.isCancelled && self.active && self.run == token {
+                        if self.mode != "audio" && !self.editing && !self.webPollBusy { self.refreshVideoRect() }
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    }
+                }
                 self.recorder.startCapture(handler: { sample, type, error in
                     Task { @MainActor in
                         guard self.run == token, self.active else { return }
@@ -166,6 +184,7 @@ import CoreImage
     func stop(keepStatus: Bool = false) {
         run += 1; generation += 1; active = false; starting = false
         rotation?.cancel(); rotation = nil
+        webPoll?.cancel(); webPoll = nil; webPollBusy = false
         request?.endAudio(); request = nil; speechTask?.cancel(); speechTask = nil
         if recorder.isRecording { recorder.stopCapture { _ in } }
         pending = ""; ocrBusy = false; scanning = false; subtitle = ""; textRegion = nil
@@ -180,7 +199,7 @@ import CoreImage
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.taskHint = .dictation
-        req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        req.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition && speechFailures < 2
         request = req
         requestStarted = Date()
         lastPublished = ""
@@ -194,14 +213,14 @@ import CoreImage
                     let line = tail.isEmpty ? result.bestTranscription.formattedString : tail
                     if !line.isEmpty, line != self.lastPublished {
                         self.lastPublished = line
-                        self.speechIssue = ""
-                        if self.mode == "audio" || Date().timeIntervalSince(self.lastOCR) > 3 {
+                        self.speechIssue = ""; self.speechFailures = 0; self.lastGoodSpeech = Date()
+                        if self.mode == "audio" || (Date().timeIntervalSince(self.lastOCR) > 3 && Date().timeIntervalSince(self.lastWebCue) > 2) {
                             self.pendingRegion = nil
                             self.acceptLine(line, from: "âm thanh")
                         }
                     }
                 }
-                if let error { self.speechIssue = error.localizedDescription }
+                if let error { self.speechIssue = error.localizedDescription; self.speechFailures += 1 }
                 if error != nil || result?.isFinal == true {
                     self.rotation?.cancel()
                     self.rotation = Task { @MainActor in
@@ -225,6 +244,8 @@ import CoreImage
         original = line; pending = line
     }
     private func refreshVideoRect() {
+        guard !webPollBusy else { return }
+        webPollBusy = true
         geometryTime = Date()
         let token = run
         let js = """
@@ -239,14 +260,35 @@ import CoreImage
             const scale=Math.min(w/v.videoWidth,h/v.videoHeight), nw=v.videoWidth*scale, nh=v.videoHeight*scale;
             x+=(w-nw)/2;y+=(h-nh)/2;w=nw;h=nh;
           }
-          return {x,y,w,h,vw:innerWidth,vh:innerHeight};
+          let cue = "";
+          const tracks = Array.from(v.textTracks || []);
+          const eligible = tracks.filter(t => t.kind === 'subtitles' || t.kind === 'captions');
+          const chinese = eligible.filter(t => /^(zh|cmn|yue)/i.test(t.language || '') || /中文|汉语|漢語|简体|繁體/.test(t.label || ''));
+          const chosen = chinese.length ? chinese : eligible.filter(t=>t.mode==='showing');
+          for(const t of chosen){
+            if(t.mode==='disabled') t.mode='hidden';
+            const text=Array.from(t.activeCues||[]).map(c=>c.text || '').join(' ').replace(/<[^>]*>/g,'').trim();
+            if(/[\\u3400-\\u9fff]/.test(text)){cue=text;break;}
+          }
+          let cueRect = null;
+          if(!cue){
+            const selectors=['.vjs-text-track-display .vjs-text-track-cue','.plyr__caption','.jw-captions-text','.art-subtitle','.dplayer-subtitle'];
+            for(const el of document.querySelectorAll(selectors.join(','))){
+              const b=el.getBoundingClientRect(), t=(el.innerText||'').trim();
+              if(b.width>0 && b.height>0 && b.left>=x-4 && b.right<=x+w+4 && b.top>=y-4 && b.bottom<=y+h+4 && /[\\u3400-\\u9fff]/.test(t)){
+                cue=t;cueRect={x:b.x,y:b.y,w:b.width,h:b.height};break;
+              }
+            }
+          }
+          return {x,y,w,h,vw:innerWidth,vh:innerHeight,cue, cueRect, paused:v.paused, time:v.currentTime};
         })()
         """
         web.evaluateJavaScript(js) { [weak self] result, _ in
             Task { @MainActor in
                 guard let self, self.run == token, self.active else { return }
-                guard let d = result as? [String: NSNumber],
-                      let x=d["x"], let y=d["y"], let w=d["w"], let h=d["h"], let vw=d["vw"], vw.doubleValue > 0 else {
+                self.webPollBusy = false
+                guard let d = result as? [String: Any],
+                      let x=d["x"] as? NSNumber, let y=d["y"] as? NSNumber, let w=d["w"] as? NSNumber, let h=d["h"] as? NSNumber, let vw=d["vw"] as? NSNumber, vw.doubleValue > 0 else {
                     self.videoRect = nil; self.detectedVideo = false; return
                 }
                 let scale = self.web.bounds.width / CGFloat(vw.doubleValue)
@@ -255,6 +297,23 @@ import CoreImage
                 self.detectedVideo = !(self.videoRect?.isEmpty ?? true)
                 if let v = self.videoRect, !v.isNull, !v.isEmpty, self.web.bounds.width > 0, self.web.bounds.height > 0 {
                     self.trackedRegion = CGRect(x: v.minX/self.web.bounds.width, y: v.minY/self.web.bounds.height, width: v.width/self.web.bounds.width, height: v.height/self.web.bounds.height)
+                    if self.mode != "audio", !self.editing, let cue = d["cue"] as? String, !cue.isEmpty {
+                        let base = self.trackedRegion ?? self.region
+                        var box = CGRect(x:base.minX+base.width*0.1,y:base.minY+base.height*0.85,width:base.width*0.8,height:base.height*0.12)
+                        if let c = d["cueRect"] as? [String:NSNumber], let cx=c["x"],let cy=c["y"],let cw=c["w"],let ch=c["h"] {
+                            let bw=self.web.bounds.width, bh=self.web.bounds.height
+                            box = CGRect(x:CGFloat(cx.doubleValue)*scale/bw,y:CGFloat(cy.doubleValue)*scale/bh,width:CGFloat(cw.doubleValue)*scale/bw,height:CGFloat(ch.doubleValue)*scale/bh)
+                        }
+                        if self.autoRegion || self.region.intersects(box) {
+                            self.lastWebCue = Date()
+                            if cue != self.original { self.webCueCount += 1 }
+                            self.pendingRegion = box
+                            if cue == self.original { self.textRegion = box }
+                            self.acceptLine(cue, from:"phụ đề web")
+                        }
+                    } else if self.source == "phụ đề web", Date().timeIntervalSince(self.lastWebCue)>0.8 {
+                        self.subtitle = ""; self.pending = ""; self.lastTranslated = ""; self.original = ""; self.textRegion = nil
+                    }
                 }
             }
         }
@@ -274,11 +333,24 @@ import CoreImage
         bytes.withUnsafeMutableBytes { ptr in
             if let base = ptr.baseAddress { ciContext.render(small, toBitmap: base, rowBytes: w*4, bounds: CGRect(x: 0,y: 0,width: w,height: h), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()) }
         }
-        let grid = (0..<(w*h)).map { i in UInt8((Int(bytes[i*4])*3 + Int(bytes[i*4+1])*6 + Int(bytes[i*4+2]))/10) }
+        var grid = [UInt8](repeating: 0, count: w*h)
+        for i in grid.indices {
+            let offset = i * 4
+            let red = Int(bytes[offset]) * 3
+            let green = Int(bytes[offset+1]) * 6
+            let blue = Int(bytes[offset+2])
+            grid[i] = UInt8((red + green + blue) / 10)
+        }
         defer { previousGrid = grid }
         guard previousGrid.count == grid.count else { return }
         var rows = [Int](repeating: 0,count: h), cols = [Int](repeating: 0,count: w)
-        for y in 0..<h { for x in 0..<w where abs(Int(grid[y*w+x])-Int(previousGrid[y*w+x])) > 20 { rows[y] += 1; cols[x] += 1 } }
+        for y in 0..<h {
+            for x in 0..<w {
+                let index = y*w+x
+                let delta = Int(grid[index]) - Int(previousGrid[index])
+                if abs(delta) > 20 { rows[y] += 1; cols[x] += 1 }
+            }
+        }
         let yr = rows.indices.filter { rows[$0] >= 5 }, xr = cols.indices.filter { cols[$0] >= 3 }
         guard let y0=yr.first, let y1=yr.last, let x0=xr.first, let x1=xr.last, y1-y0 >= 4, x1-x0 >= 8 else { return }
         let candidate = CGRect(x: CGFloat(max(0,x0-1))/CGFloat(w), y: CGFloat(max(0,h-y1-2))/CGFloat(h), width: CGFloat(min(w,x1+2)-max(0,x0-1))/CGFloat(w), height: CGFloat(min(h,y1+2)-max(0,y0-1))/CGFloat(h))
@@ -290,7 +362,7 @@ import CoreImage
     }
     private func scanFrame(_ sample: CMSampleBuffer, token: Int) {
         let now = Date()
-        if now.timeIntervalSince(geometryTime) > 0.4 { refreshVideoRect() }
+        if now.timeIntervalSince(geometryTime) > 0.8 { refreshVideoRect() }
         guard let pixel = CMSampleBufferGetImageBuffer(sample),
               let window = web.window, window.bounds.width > 0, window.bounds.height > 0 else { return }
         let screen = window.bounds
@@ -298,6 +370,7 @@ import CoreImage
         guard fh > 0, abs(fw/fh - screen.width/screen.height) < 0.15 else { return }
         let webBox = web.convert(web.bounds, to: window)
         guard webBox.width > 0, webBox.height > 0 else { return }
+        if now.timeIntervalSince(lastWebCue) < 0.8 { scanning = false; return }
         guard !editing, !ocrBusy, now >= nextScan else { return }
         // ReplayKit sees our own overlay. Briefly hide it before sampling so OCR
         // reads original pixels, not the Vietnamese translation.
@@ -347,6 +420,7 @@ import CoreImage
                     let absolute = CGRect(x: b.minX*screen.width+screen.minX, y: (1-b.maxY)*screen.height+screen.minY, width: b.width*screen.width, height: b.height*screen.height)
                     let normalized = CGRect(x: (absolute.minX-webBox.minX)/webBox.width, y: (absolute.minY-webBox.minY)/webBox.height, width: absolute.width/webBox.width, height: absolute.height/webBox.height).intersection(selectedRegion)
                     guard !normalized.isNull, !normalized.isEmpty else { return }
+                    guard Date().timeIntervalSince(self.lastWebCue) > 0.8 else { return }
                     self.lastOCR = Date()
                     self.pendingRegion = normalized
                     if line == self.original { self.textRegion = normalized }
@@ -381,10 +455,17 @@ import CoreImage
             let from = source
             let targetRegion = pendingRegion
             do {
-                let result = try await session.translate(text)
+                let translated: String
+                if let saved = textCache[text] { translated = saved }
+                else {
+                    let result = try await session.translate(text)
+                    translated = result.targetText
+                    if textCache.count > 250 { textCache.removeAll(keepingCapacity:true) }
+                    textCache[text] = translated
+                }
                 guard active, token == run else { continue }
                 guard text == pending else { continue }
-                subtitle = result.targetText
+                subtitle = translated
                 textRegion = targetRegion
                 lastTranslated = text
                 status = "Đang dịch từ " + from
@@ -468,7 +549,7 @@ struct ContentView: View {
             if !player.hideControls {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 1.2", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 1.3", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -497,7 +578,7 @@ struct ContentView: View {
                                 .lineLimit(3).minimumScaleFactor(0.65)
                                 .padding(.horizontal,5).padding(.vertical,3)
                                 .frame(width: width).frame(minHeight: max(20,r.height*geo.size.height+5))
-                                .background(Color.black.opacity(0.94),in: RoundedRectangle(cornerRadius: 4))
+                                .background(player.maskChinese ? Color.black.opacity(0.98) : Color.black.opacity(0.45),in: RoundedRectangle(cornerRadius: 4))
                                 .position(x: min(geo.size.width-width/2,max(width/2,r.midX*geo.size.width)), y: r.midY*geo.size.height)
                                 .allowsHitTesting(false)
                         } else {
@@ -541,6 +622,10 @@ struct ContentView: View {
                         Button("Quyền âm thanh") { player.requestPermissions() }.buttonStyle(.bordered)
                         Button { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } } label: { Image(systemName: "gearshape") }
                     }.font(.caption)
+                    if player.mode != "audio" {
+                        Toggle("Che / làm tối chữ Trung", isOn: $player.maskChinese).font(.caption)
+                        if player.active { Text("Web: \(player.webCueCount) câu · OCR: \(player.frames) khung · Âm: \(player.packets) gói").font(.caption2).foregroundStyle(.secondary) }
+                    }
                     if !player.audioPermission.isEmpty { Text(player.audioPermission).font(.caption2).foregroundStyle(.secondary) }
                     HStack {
                         Button { if player.active || player.starting { player.stop() } else { player.start() } } label: { Label(player.active || player.starting ? "Tắt Vietsub" : "Bật Vietsub", systemImage: player.active ? "stop.fill" : "play.fill").frame(maxWidth: .infinity).padding(5) }.buttonStyle(.borderedProminent).tint(player.active ? .red : .blue).disabled(!player.translationReady && !player.active)
