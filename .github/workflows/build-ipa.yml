@@ -1,0 +1,36 @@
+name: Build VietSub Live IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -version
+      - name: Compile iPhone app without signing
+        run: |
+          set -o pipefail
+          xcodebuild -project VietSubLive.xcodeproj -scheme VietSubLive -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p output/Payload
+          cp -R build/Build/Products/Release-iphoneos/VietSubLive.app output/Payload/
+          cd output
+          zip -qry VietSubLive-unsigned.ipa Payload
+          unzip -t VietSubLive-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VietSubLive-unsigned-IPA
+          path: output/VietSubLive-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Build-log
+          path: build.log
+          if-no-files-found: ignore
