@@ -836,7 +836,6 @@ struct ContentView: View {
                                 }
                             }
                             ForEach(player.lines, id: \.id) { (line: OCRLine) in
-                                ZStack {
                                 if player.overlayText {
                                     if !player.scanning, player.maskChinese, !line.vietnamese.isEmpty, let patch = line.patch {
                                         Image(decorative: patch, scale: 1, orientation: .up)
