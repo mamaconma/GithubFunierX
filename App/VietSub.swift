@@ -86,13 +86,15 @@ private struct OCRHit {
     private var scanPass = 0
     @Published var blurStrength: Double = 1.0
     @Published var lines: [OCRLine] = []
+    @Published var previousLines: [OCRLine] = []
+    private var previousUntil = Date.distantPast
     private var lastVisualFrame = Date.distantPast
     private var regionEpoch = 0
     private let renderContext = CIContext(options: [.cacheIntermediates: false])
     private var lastScanSignature = CGRect.zero
     private var lastScanSize = CGSize.zero
     private func clearVisuals() {
-        lines = []; lastVisualFrame = .distantPast; regionEpoch += 1
+        lines = []; previousLines = []; lastVisualFrame = .distantPast; regionEpoch += 1
     }
     @Published var audioLevel = 0
     private var lastAudioMeter = Date.distantPast
@@ -615,6 +617,13 @@ private struct OCRHit {
                 for prior in old where !used.contains(prior.id) && Date().timeIntervalSince(prior.seen) < self.holdTime {
                     if !prior.vietnamese.isEmpty { updated.append(prior) }
                 }
+                let replaced = old.filter { prior in
+                    !prior.vietnamese.isEmpty && updated.contains { $0.text != prior.text && $0.rect.intersects(prior.rect) }
+                }
+                if !replaced.isEmpty {
+                    self.previousLines = replaced
+                    self.previousUntil = Date().addingTimeInterval(1.0)
+                }
                 self.lines = updated
                 self.lastVisualFrame = Date()
                 if !hits.isEmpty {
@@ -642,6 +651,7 @@ private struct OCRHit {
             try? await Task.sleep(nanoseconds: 10_000_000)
             guard !Task.isCancelled else { break }
             guard active else { continue }
+            if !previousLines.isEmpty && Date() >= previousUntil { previousLines = [] }
             // Only completed OCR observations expire visible lines.
             if !lines.isEmpty && !(engine == "hybrid" && Date().timeIntervalSince(lastWebCue)<0.6 && source == "phụ đề web") {
                 let needed = Array(Set(lines.filter { $0.vietnamese.isEmpty }.map(\.text)))
@@ -764,16 +774,13 @@ struct RegionFrame: View {
 struct TranslatedGlyphLine: View {
     let line: OCRLine
     let size: CGSize
-    let offsetY: CGFloat
     var body: some View {
         let vertical = abs(line.angle) == 90
         let height = max(8, vertical ? line.rect.width*size.width : line.rect.height*size.height)
         let fontSize = min(100,max(6,height*0.90))
-        let font = UIFont.systemFont(ofSize:fontSize,weight:.semibold)
-        let measured = (line.vietnamese as NSString).size(withAttributes:[.font:font]).width
-        let available = max(8,(vertical ? size.height : size.width)-16)
-        let original = vertical ? line.maskRect.height*size.height : line.maskRect.width*size.width
-        let width = min(available,max(original,measured+8))
+        let available = max(20,(vertical ? size.height : size.width)-16)
+        let measured = (line.vietnamese as NSString).size(withAttributes:[.font:UIFont.systemFont(ofSize:fontSize,weight:.semibold)]).width
+        let width = min(available,max(20,measured+8))
         let x = vertical ? line.rect.midX*size.width : min(size.width-width/2,max(width/2,line.rect.midX*size.width))
         Text(line.vietnamese)
             .font(.system(size:fontSize,weight:.semibold))
@@ -785,7 +792,7 @@ struct TranslatedGlyphLine: View {
             .shadow(color:.black,radius:0.8,x:-1,y:-1)
             .frame(width:width)
             .rotationEffect(.degrees(line.angle))
-            .position(x:x,y:max(height/2,line.rect.midY*size.height-offsetY))
+            .position(x:x,y:line.rect.midY*size.height)
             .allowsHitTesting(false)
     }
 }
@@ -809,6 +816,12 @@ struct ContentView: View {
                     Browser(web: player.web)
                     if !player.editing {
                         if !player.lines.isEmpty {
+                            ForEach(player.previousLines) { line in
+                                if player.overlayText {
+                                    TranslatedGlyphLine(line:line,size:geo.size)
+                                        .offset(y:-max(32,line.rect.height*geo.size.height*2.5))
+                                }
+                            }
                             ForEach(player.lines) { line in
                                 if player.overlayText {
                                     if !player.scanning, player.maskChinese, !line.vietnamese.isEmpty, let patch = line.patch {
