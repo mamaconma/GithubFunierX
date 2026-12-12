@@ -7,6 +7,7 @@ import AVFoundation
 import Vision
 import CoreMedia
 import UIKit
+import CoreImage
 
 @MainActor final class Player: ObservableObject {
     static let first = "https://hongguoduanju.com/player/7709249689140350014"
@@ -23,7 +24,45 @@ import UIKit
     @Published var packets = 0
     @Published var frames = 0
     @Published var mode = "auto"
-    @Published var scanY = 0.69
+    @Published var autoRegion = true
+    @Published var editing = false
+    @Published var manualRegion = CGRect(x: 0.08, y: 0.30, width: 0.84, height: 0.48)
+    @Published var trackedRegion: CGRect?
+    @Published var textRegion: CGRect?
+    @Published var scanning = false
+    @Published var overlayText = true
+    @Published var audioPermission = ""
+    private var pendingRegion: CGRect?
+    private var previousGrid: [UInt8] = []
+    private var motionCandidate: CGRect?
+    private var motionTime = Date.distantPast
+    private var nextScan = Date.distantPast
+    private var scanStarted = Date.distantPast
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    var region: CGRect { autoRegion ? (trackedRegion ?? manualRegion) : manualRegion }
+    func adjustRegion(_ rect: CGRect) {
+        let w = min(1, max(0.10, rect.width)), h = min(1, max(0.045, rect.height))
+        manualRegion = CGRect(x: min(1-w,max(0,rect.minX)), y: min(1-h,max(0,rect.minY)), width: w, height: h)
+        autoRegion = false
+        textRegion = nil; pendingRegion = nil; subtitle = ""; lastTranslated = ""; pending = ""
+    }
+    func editRegion() {
+        if !editing { manualRegion = region; autoRegion = false }
+        editing.toggle()
+    }
+    func enableAuto() { editing = false; autoRegion = true; geometryTime = .distantPast }
+    func requestPermissions() {
+        SFSpeechRecognizer.requestAuthorization { auth in
+            Task { @MainActor in
+                self.audioPermission = auth == .authorized ? "Speech: đã cấp" : "Speech: chưa cấp"
+            }
+        }
+        if mic {
+            AVAudioApplication.requestRecordPermission { granted in
+                Task { @MainActor in self.audioPermission += granted ? " · Micro: đã cấp" : " · Micro: bị từ chối" }
+            }
+        }
+    }
     @Published var detectedVideo = false
     @Published var speechIssue = ""
     private var ocrTime = Date.distantPast
@@ -64,16 +103,26 @@ import UIKit
         guard let url = URL(string: value), ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { status = "Link không hợp lệ"; return }
         address = url.absoluteString
         clearText()
-        videoRect = nil; detectedVideo = false; geometryTime = .distantPast
+        videoRect = nil; detectedVideo = false; geometryTime = .distantPast; trackedRegion = nil; previousGrid = []; motionCandidate = nil
         lastOCR = .distantPast
         if active && speechAllowed && mode != "ocr" { beginRecognition() }
         web.load(URLRequest(url: url))
     }
-    private func clearText() { original = ""; subtitle = ""; pending = ""; lastPublished = ""; lastTranslated = ""; source = "" }
+    private func clearText() { original = ""; subtitle = ""; pending = ""; lastPublished = ""; lastTranslated = ""; source = ""; textRegion = nil; pendingRegion = nil }
     func start() {
         guard !active && !starting else { return }
         guard translationReady else { status = "Cần tải ngôn ngữ dịch trước"; return }
+        if mic && mode != "ocr" && AVAudioApplication.shared.recordPermission != .granted {
+            AVAudioApplication.requestRecordPermission { granted in
+                Task { @MainActor in
+                    if granted { self.start() }
+                    else { self.status = "Chưa có quyền micro. Mở Cài đặt hoặc tắt Micro." }
+                }
+            }
+            return
+        }
         starting = true
+        editing = false
         run += 1
         let token = run
         SFSpeechRecognizer.requestAuthorization { auth in
@@ -83,7 +132,7 @@ import UIKit
                 guard self.recorder.isAvailable else { self.starting = false; self.status = "Thiết bị chưa sẵn sàng thu hình"; return }
                 if !self.speechAllowed && self.mode == "audio" { self.starting = false; self.status = "Hãy cấp quyền Speech hoặc chọn Chữ trên phim"; return }
                 self.recorder.isMicrophoneEnabled = self.mic
-                self.packets = 0; self.frames = 0; self.speechIssue = ""; self.lastOCR = .distantPast; self.ocrTime = .distantPast; self.ocrBusy = false
+                self.packets = 0; self.frames = 0; self.speechIssue = ""; self.lastOCR = .distantPast; self.ocrTime = .distantPast; self.ocrBusy = false; self.scanning = false; self.nextScan = .distantPast
                 self.clearText()
                 self.lastHeard = Date()
                 self.active = true
@@ -119,7 +168,7 @@ import UIKit
         rotation?.cancel(); rotation = nil
         request?.endAudio(); request = nil; speechTask?.cancel(); speechTask = nil
         if recorder.isRecording { recorder.stopCapture { _ in } }
-        pending = ""; ocrBusy = false
+        pending = ""; ocrBusy = false; scanning = false; subtitle = ""; textRegion = nil
         if !keepStatus { status = "Đã tắt Vietsub" }
     }
     private func beginRecognition() {
@@ -147,6 +196,7 @@ import UIKit
                         self.lastPublished = line
                         self.speechIssue = ""
                         if self.mode == "audio" || Date().timeIntervalSince(self.lastOCR) > 3 {
+                            self.pendingRegion = nil
                             self.acceptLine(line, from: "âm thanh")
                         }
                     }
@@ -203,31 +253,69 @@ import UIKit
                 let rect = CGRect(x: CGFloat(x.doubleValue)*scale, y: CGFloat(y.doubleValue)*scale, width: CGFloat(w.doubleValue)*scale, height: CGFloat(h.doubleValue)*scale)
                 self.videoRect = rect.intersection(self.web.bounds)
                 self.detectedVideo = !(self.videoRect?.isEmpty ?? true)
+                if let v = self.videoRect, !v.isNull, !v.isEmpty, self.web.bounds.width > 0, self.web.bounds.height > 0 {
+                    self.trackedRegion = CGRect(x: v.minX/self.web.bounds.width, y: v.minY/self.web.bounds.height, width: v.width/self.web.bounds.width, height: v.height/self.web.bounds.height)
+                }
             }
         }
     }
+    // Motion fallback samples only the web viewport. No network or frame storage.
+    private func trackMotion(_ pixel: CVPixelBuffer, webBox: CGRect, screen: CGRect) {
+        let now = Date()
+        guard !detectedVideo, autoRegion, now.timeIntervalSince(motionTime) > 0.55 else { return }
+        motionTime = now
+        let img = CIImage(cvPixelBuffer: pixel)
+        let sx = img.extent.width/screen.width, sy = img.extent.height/screen.height
+        let area = CGRect(x: (webBox.minX-screen.minX)*sx, y: (screen.maxY-webBox.maxY)*sy, width: webBox.width*sx, height: webBox.height*sy).intersection(img.extent)
+        guard !area.isEmpty, area.width > 10, area.height > 10 else { return }
+        let w = 24, h = 36
+        let small = img.cropped(to: area).transformed(by: CGAffineTransform(translationX: -area.minX, y: -area.minY)).transformed(by: CGAffineTransform(scaleX: CGFloat(w)/area.width, y: CGFloat(h)/area.height))
+        var bytes = [UInt8](repeating: 0, count: w*h*4)
+        bytes.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress { ciContext.render(small, toBitmap: base, rowBytes: w*4, bounds: CGRect(x: 0,y: 0,width: w,height: h), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()) }
+        }
+        let grid = (0..<(w*h)).map { i in UInt8((Int(bytes[i*4])*3 + Int(bytes[i*4+1])*6 + Int(bytes[i*4+2]))/10) }
+        defer { previousGrid = grid }
+        guard previousGrid.count == grid.count else { return }
+        var rows = [Int](repeating: 0,count: h), cols = [Int](repeating: 0,count: w)
+        for y in 0..<h { for x in 0..<w where abs(Int(grid[y*w+x])-Int(previousGrid[y*w+x])) > 20 { rows[y] += 1; cols[x] += 1 } }
+        let yr = rows.indices.filter { rows[$0] >= 5 }, xr = cols.indices.filter { cols[$0] >= 3 }
+        guard let y0=yr.first, let y1=yr.last, let x0=xr.first, let x1=xr.last, y1-y0 >= 4, x1-x0 >= 8 else { return }
+        let candidate = CGRect(x: CGFloat(max(0,x0-1))/CGFloat(w), y: CGFloat(max(0,h-y1-2))/CGFloat(h), width: CGFloat(min(w,x1+2)-max(0,x0-1))/CGFloat(w), height: CGFloat(min(h,y1+2)-max(0,y0-1))/CGFloat(h))
+        guard candidate.height < 0.92 else { return }
+        if let old = motionCandidate, abs(old.midY-candidate.midY)<0.10, abs(old.midX-candidate.midX)<0.12 {
+            trackedRegion = old.union(candidate).intersection(CGRect(x:0,y:0,width:1,height:1))
+        }
+        motionCandidate = candidate
+    }
     private func scanFrame(_ sample: CMSampleBuffer, token: Int) {
         let now = Date()
-        if now.timeIntervalSince(geometryTime) > 1.5 { refreshVideoRect() }
-        guard !ocrBusy, now.timeIntervalSince(ocrTime) > 0.8,
-              let pixel = CMSampleBufferGetImageBuffer(sample),
+        if now.timeIntervalSince(geometryTime) > 0.4 { refreshVideoRect() }
+        guard let pixel = CMSampleBufferGetImageBuffer(sample),
               let window = web.window, window.bounds.width > 0, window.bounds.height > 0 else { return }
         let screen = window.bounds
         let fw = CGFloat(CVPixelBufferGetWidth(pixel)), fh = CGFloat(CVPixelBufferGetHeight(pixel))
         guard fh > 0, abs(fw/fh - screen.width/screen.height) < 0.15 else { return }
-        let local: CGRect
-        if let v = videoRect, !v.isEmpty {
-            local = CGRect(x: v.minX + v.width*0.08, y: v.minY + v.height*0.72, width: v.width*0.84, height: v.height*0.28)
-        } else {
-            let b = web.bounds
-            local = CGRect(x: b.width*0.1, y: b.height*CGFloat(scanY-0.065), width: b.width*0.8, height: b.height*0.13)
+        let webBox = web.convert(web.bounds, to: window)
+        guard webBox.width > 0, webBox.height > 0 else { return }
+        guard !editing, !ocrBusy, now >= nextScan else { return }
+        // ReplayKit sees our own overlay. Briefly hide it before sampling so OCR
+        // reads original pixels, not the Vietnamese translation.
+        if !scanning {
+            scanning = true; scanStarted = now; return
         }
+        guard now.timeIntervalSince(scanStarted) >= 0.10 else { return }
+        trackMotion(pixel, webBox: webBox, screen: screen)
+        let v = region
+        let local = CGRect(x: v.minX*web.bounds.width, y: v.minY*web.bounds.height, width: v.width*web.bounds.width, height: v.height*web.bounds.height)
         let crop = web.convert(local, to: window).intersection(screen)
-        guard !crop.isNull, crop.width > 15, crop.height > 12 else { return }
+        guard !crop.isNull, crop.width > 15, crop.height > 12 else { scanning = false; nextScan = now.addingTimeInterval(0.7); return }
         let roi = CGRect(x: (crop.minX-screen.minX)/screen.width,
                          y: 1-(crop.maxY-screen.minY)/screen.height,
                          width: crop.width/screen.width, height: crop.height/screen.height)
         ocrBusy = true; ocrTime = now; frames += 1
+        scanning = false; nextScan = now.addingTimeInterval(0.75)
+        let selectedRegion = v
         ocrQueue.async { [weak self] in
             let req = VNRecognizeTextRequest()
             req.recognitionLevel = .accurate
@@ -236,6 +324,7 @@ import UIKit
             req.regionOfInterest = roi
             req.minimumTextHeight = 0.008
             var line = ""
+            var found: CGRect?
             do {
                 try VNImageRequestHandler(cvPixelBuffer: pixel, orientation: .up, options: [:]).perform([req])
                 let matches = (req.results ?? []).compactMap { obs -> (String, CGRect)? in
@@ -246,14 +335,24 @@ import UIKit
                           !["红果短剧","免费全集","打开App","前往","隐私政策","权限列表","版权所有"].contains(where: { t.contains($0) }) else { return nil }
                     return (t,obs.boundingBox)
                 }
-                line = matches.sorted { $0.1.midY > $1.1.midY }.prefix(2).map { $0.0 }.joined(separator: " ")
+                let chosen = Array(matches.sorted { $0.1.midY < $1.1.midY }.prefix(2)).sorted { $0.1.midY > $1.1.midY }
+                line = chosen.map { $0.0 }.joined(separator: " ")
+                if let first = chosen.first { found = chosen.dropFirst().reduce(first.1) { $0.union($1.1) } }
             } catch {}
             Task { @MainActor in
                 guard let self, self.run == token, self.active else { return }
                 self.ocrBusy = false
-                if !line.isEmpty {
+                guard !self.editing, self.region.intersects(selectedRegion) else { return }
+                if !line.isEmpty, let b = found {
+                    let absolute = CGRect(x: b.minX*screen.width+screen.minX, y: (1-b.maxY)*screen.height+screen.minY, width: b.width*screen.width, height: b.height*screen.height)
+                    let normalized = CGRect(x: (absolute.minX-webBox.minX)/webBox.width, y: (absolute.minY-webBox.minY)/webBox.height, width: absolute.width/webBox.width, height: absolute.height/webBox.height).intersection(selectedRegion)
+                    guard !normalized.isNull, !normalized.isEmpty else { return }
                     self.lastOCR = Date()
+                    self.pendingRegion = normalized
+                    if line == self.original { self.textRegion = normalized }
                     self.acceptLine(line, from: "chữ trên phim")
+                } else if Date().timeIntervalSince(self.lastOCR) > 1.5 && self.source == "chữ trên phim" {
+                    self.subtitle = ""; self.textRegion = nil; self.pending = ""; self.lastTranslated = ""; self.original = ""
                 }
             }
         }
@@ -280,11 +379,13 @@ import UIKit
             guard !text.isEmpty, text != lastTranslated else { continue }
             let token = run
             let from = source
+            let targetRegion = pendingRegion
             do {
                 let result = try await session.translate(text)
                 guard active, token == run else { continue }
-                guard text == pending || Date().timeIntervalSince(lastHeard) < 3 else { continue }
+                guard text == pending else { continue }
                 subtitle = result.targetText
+                textRegion = targetRegion
                 lastTranslated = text
                 status = "Đang dịch từ " + from
             } catch {
@@ -304,6 +405,60 @@ struct Browser: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
+struct RegionFrame: View {
+    let region: CGRect
+    let size: CGSize
+    let editing: Bool
+    let change: (CGRect) -> Void
+    @State private var startRect: CGRect?
+    @State private var pinchRect: CGRect?
+    private let blue = Color(red: 0.10,green: 0.68,blue: 1)
+    private var rect: CGRect { CGRect(x:region.minX*size.width,y:region.minY*size.height,width:region.width*size.width,height:region.height*size.height) }
+    func drag(_ x: Int, _ y: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .global).onChanged { v in
+            guard size.width>0,size.height>0 else { return }
+            if startRect == nil { startRect = region }
+            guard let r=startRect else { return }
+            let dx=v.translation.width/size.width, dy=v.translation.height/size.height
+            if x==0 && y==0 { change(r.offsetBy(dx:dx,dy:dy)); return }
+            var l=r.minX,t=r.minY,rr=r.maxX,bb=r.maxY
+            if x<0 { l=min(rr-0.10,max(0,l+dx)) }
+            if x>0 { rr=max(l+0.10,min(1,rr+dx)) }
+            if y<0 { t=min(bb-0.045,max(0,t+dy)) }
+            if y>0 { bb=max(t+0.045,min(1,bb+dy)) }
+            change(CGRect(x:l,y:t,width:rr-l,height:bb-t))
+        }.onEnded { _ in startRect=nil }
+    }
+    var pinch: some Gesture {
+        MagnifyGesture().onChanged { v in
+            if pinchRect == nil { pinchRect=region }
+            guard let r=pinchRect else { return }
+            let w=r.width*v.magnification,h=r.height*v.magnification
+            change(CGRect(x:r.midX-w/2,y:r.midY-h/2,width:w,height:h))
+        }.onEnded { _ in pinchRect=nil }
+    }
+    var body: some View {
+        ZStack(alignment:.topLeading) {
+            if editing {
+                Rectangle().fill(blue.opacity(0.10)).overlay(Rectangle().strokeBorder(blue,lineWidth:3))
+                    .frame(width:rect.width,height:rect.height).contentShape(Rectangle())
+                    .gesture(drag(0,0)).simultaneousGesture(pinch)
+                    .position(x:rect.midX,y:rect.midY)
+                ForEach(0..<8,id:\.self) { i in
+                    let xs=[-1,0,1,-1,1,-1,0,1], ys=[-1,-1,-1,0,0,1,1,1]
+                    let x=xs[i],y=ys[i]
+                    ZStack { Color.clear; RoundedRectangle(cornerRadius:3).fill(blue).overlay(RoundedRectangle(cornerRadius:3).stroke(.white,lineWidth:1.5)).frame(width:14,height:14) }
+                    .frame(width:36,height:36).contentShape(Rectangle())
+                    .gesture(drag(x,y))
+                    .position(x:x<0 ? rect.minX : x>0 ? rect.maxX : rect.midX,y:y<0 ? rect.minY : y>0 ? rect.maxY : rect.midY)
+                }
+            } else {
+                Rectangle().strokeBorder(blue.opacity(0.8),lineWidth:2).frame(width:rect.width,height:rect.height).position(x:rect.midX,y:rect.midY).allowsHitTesting(false)
+            }
+        }.frame(width:size.width,height:size.height).allowsHitTesting(editing)
+    }
+}
+
 struct ContentView: View {
     @StateObject private var player = Player()
     @Environment(\.scenePhase) private var phase
@@ -313,7 +468,7 @@ struct ContentView: View {
             if !player.hideControls {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 1.1", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 1.2", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -330,17 +485,35 @@ struct ContentView: View {
                     }.buttonStyle(.bordered)
                 }.padding(10)
             }
-            ZStack(alignment: .bottom) {
-                Browser(web: player.web)
-                if !player.subtitle.isEmpty || (player.showChinese && !player.original.isEmpty) {
-                    VStack(spacing: 4) {
-                        if player.showChinese && player.mode == "audio" { Text(player.original).font(.caption).foregroundStyle(.white.opacity(0.85)) }
-                        Text(player.subtitle).font(.system(size: 21, weight: .semibold)).foregroundStyle(.white).multilineTextAlignment(.center)
-                    }.padding(10).background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 12).padding(.bottom, 18).allowsHitTesting(false)
-                }
-                if player.hideControls {
-                    VStack { HStack { Spacer(); Button { player.hideControls = false } label: { Image(systemName: "arrow.down.right.and.arrow.up.left").padding(14).background(.black.opacity(0.8), in: Circle()) } }; Spacer() }.padding(8)
-                }
+            GeometryReader { geo in
+                ZStack(alignment: .bottom) {
+                    Browser(web: player.web)
+                    if !player.scanning && !player.editing && !player.subtitle.isEmpty {
+                        if player.overlayText, let r = player.textRegion {
+                            let width = min(geo.size.width*0.96, max(r.width*geo.size.width+14, geo.size.width*0.32))
+                            Text(player.subtitle)
+                                .font(.system(size: min(23,max(13,r.height*geo.size.height*0.78)),weight: .semibold))
+                                .multilineTextAlignment(.center).foregroundStyle(.white)
+                                .lineLimit(3).minimumScaleFactor(0.65)
+                                .padding(.horizontal,5).padding(.vertical,3)
+                                .frame(width: width, minHeight: max(20,r.height*geo.size.height+5))
+                                .background(Color.black.opacity(0.94),in: RoundedRectangle(cornerRadius: 4))
+                                .position(x: min(geo.size.width-width/2,max(width/2,r.midX*geo.size.width)), y: r.midY*geo.size.height)
+                                .allowsHitTesting(false)
+                        } else {
+                            VStack(spacing: 4) {
+                                if player.showChinese { Text(player.original).font(.caption).foregroundStyle(.white.opacity(0.85)) }
+                                Text(player.subtitle).font(.system(size: 21, weight: .semibold)).foregroundStyle(.white).multilineTextAlignment(.center)
+                            }.padding(10).background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 12).padding(.bottom, 18).allowsHitTesting(false)
+                        }
+                    }
+                    if player.editing || (player.autoRegion && player.active && player.mode != "audio") {
+                        RegionFrame(region: player.region, size: geo.size, editing: player.editing, change: player.adjustRegion)
+                    }
+                    if player.hideControls {
+                        VStack { HStack { Spacer(); Button { player.hideControls = false } label: { Image(systemName: "arrow.down.right.and.arrow.up.left").padding(14).background(.black.opacity(0.8), in: Circle()) } }; Spacer() }.padding(8)
+                    }
+                }.clipped()
             }
             if !player.hideControls {
                 VStack(alignment: .leading, spacing: 8) {
@@ -355,17 +528,20 @@ struct ContentView: View {
                         Text("Chữ trên phim").tag("ocr")
                         Text("Âm thanh").tag("audio")
                     }.pickerStyle(.segmented).disabled(player.active || player.starting)
-                    if player.mode != "audio" && !player.detectedVideo {
+                    if player.mode != "audio" {
                         HStack {
-                            Text("Vùng chữ").font(.caption)
-                            Slider(value: $player.scanY, in: 0.15...0.90)
-                            Text("\(Int(player.scanY * 100))%").font(.caption.monospacedDigit())
-                        }
+                            Button { player.enableAuto() } label: { Label("Auto bám", systemImage: "viewfinder") }.tint(player.autoRegion ? .cyan : .gray)
+                            Button { player.editRegion() } label: { Label(player.editing ? "Xong" : "Chỉnh khung", systemImage: "crop") }.tint(player.editing ? .green : .blue)
+                            Spacer()
+                            Toggle("Đè chữ", isOn: $player.overlayText).font(.caption).fixedSize()
+                        }.buttonStyle(.bordered)
                     }
                     HStack {
                         Toggle("Micro", isOn: $player.mic).disabled(player.active || player.starting || player.mode == "ocr")
-                        Toggle("Trung", isOn: $player.showChinese).disabled(player.mode != "audio")
-                    }.font(.caption).toggleStyle(.switch)
+                        Button("Quyền âm thanh") { player.requestPermissions() }.buttonStyle(.bordered)
+                        Button { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } } label: { Image(systemName: "gearshape") }
+                    }.font(.caption)
+                    if !player.audioPermission.isEmpty { Text(player.audioPermission).font(.caption2).foregroundStyle(.secondary) }
                     HStack {
                         Button { if player.active || player.starting { player.stop() } else { player.start() } } label: { Label(player.active || player.starting ? "Tắt Vietsub" : "Bật Vietsub", systemImage: player.active ? "stop.fill" : "play.fill").frame(maxWidth: .infinity).padding(5) }.buttonStyle(.borderedProminent).tint(player.active ? .red : .blue).disabled(!player.translationReady && !player.active)
                         if !player.translationReady { Button("Tải bộ dịch") { player.retryTranslation() }.buttonStyle(.bordered) }
