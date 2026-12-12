@@ -526,7 +526,7 @@ private struct OCRHit {
         let renderer = renderContext
         ocrBusy = true; ocrTime = now; frames += 1
         scanning = false
-        nextScan = now.addingTimeInterval(detailed ? 0.42 : 0.30)
+        nextScan = now.addingTimeInterval(detailed ? 0.20 : 0.10)
         ocrQueue.async { [weak self] in
             let img = CIImage(cvPixelBuffer: pixel)
             let ew = img.extent.width, eh = img.extent.height
@@ -541,7 +541,7 @@ private struct OCRHit {
                 let factor: CGFloat = detailed ? max(1,min(2,2400/longest)) : 1
                 let enlarged = moved.transformed(by:CGAffineTransform(scaleX:factor,y:factor))
                 let req = VNRecognizeTextRequest()
-                req.recognitionLevel = .accurate
+                req.recognitionLevel = detailed ? .accurate : .fast
                 req.recognitionLanguages = ["zh-Hans","zh-Hant","en-US"]
                 req.usesLanguageCorrection = false
                 req.minimumTextHeight = detailed ? 0.001 : 0.004
@@ -639,10 +639,10 @@ private struct OCRHit {
             status = "Mở phim rồi bấm Bật Vietsub"
         } catch { status = "Không tải được bộ dịch: \(error.localizedDescription)"; return }
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: 10_000_000)
             guard !Task.isCancelled else { break }
             guard active else { continue }
-            if !lines.isEmpty && Date().timeIntervalSince(lastVisualFrame) > 2.0 { withAnimation(.easeOut(duration:0.18)) { lines = [] } }
+            // Only completed OCR observations expire visible lines.
             if !lines.isEmpty && !(engine == "hybrid" && Date().timeIntervalSince(lastWebCue)<0.6 && source == "phụ đề web") {
                 let needed = Array(Set(lines.filter { $0.vietnamese.isEmpty }.map(\.text)))
                 if !needed.isEmpty {
@@ -652,7 +652,7 @@ private struct OCRHit {
                         let requests = needed.map { TranslationSession.Request(sourceText:$0,clientIdentifier:$0) }
                         let responses = try await session.translations(from:requests)
                         guard active, run == token, regionEpoch == epoch else { continue }
-                        if textCache.count > 500 { textCache.removeAll(keepingCapacity:true) }
+                        if textCache.count > 5000 { textCache = textCache.filter { entry in lines.contains { $0.text == entry.key } } }
                         for response in responses { textCache[response.sourceText] = response.targetText }
                         var translatedLines = lines
                         for index in translatedLines.indices {
@@ -765,17 +765,18 @@ struct TranslatedGlyphLine: View {
     let line: OCRLine
     let size: CGSize
     var body: some View {
-        let height = max(8,line.rect.height*size.height)
-        let width = min(size.width*0.98,max(18,line.maskRect.width*size.width))
-        let x = min(size.width-width/2,max(width/2,line.rect.midX*size.width))
+        let vertical = abs(line.angle) == 90
+        let height = max(8,(vertical ? line.rect.width*size.width : line.rect.height*size.height))
+        let width = max(8,vertical ? line.maskRect.height*size.height : line.maskRect.width*size.width)
         Text(line.vietnamese)
-            .font(.system(size:min(100,max(6,height*1.05)),weight:.semibold))
+            .font(.system(size:min(100,max(6,height*0.90)),weight:.semibold))
             .foregroundStyle(.white)
-            .lineLimit(2).minimumScaleFactor(0.5)
+            .lineLimit(1).minimumScaleFactor(0.65).allowsTightening(true)
             .shadow(color:.black,radius:0.8,x:1,y:1)
             .shadow(color:.black,radius:0.8,x:-1,y:-1)
             .frame(width:width)
-            .position(x:x,y:line.rect.midY*size.height)
+            .rotationEffect(.degrees(line.angle))
+            .position(x:line.rect.midX*size.width,y:line.rect.midY*size.height)
             .allowsHitTesting(false)
     }
 }
@@ -792,7 +793,7 @@ struct ContentView: View {
                         if !player.lines.isEmpty {
                             ForEach(player.lines) { line in
                                 if player.overlayText {
-                                    if !player.scanning, player.maskChinese, let patch = line.patch {
+                                    if !player.scanning, player.maskChinese, !line.vietnamese.isEmpty, let patch = line.patch {
                                         Image(decorative:patch,scale:1,orientation:.up)
                                             .resizable()
                                             .frame(width:max(1,line.maskRect.width*geo.size.width),height:max(1,line.maskRect.height*geo.size.height))
@@ -838,7 +839,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 2.2", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 2.3", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
