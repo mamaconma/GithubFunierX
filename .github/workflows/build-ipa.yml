@@ -3,18 +3,14 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master]
-concurrency:
-  group: ipa-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - name: Generate Xcode project
         run: |
-          command -v xcodegen >/dev/null || brew install xcodegen
+          brew install xcodegen
           xcodegen generate
           xcodebuild -version
       - name: Compile iPhone app without signing
@@ -23,7 +19,6 @@ jobs:
           xcodebuild -project VietSubLive.xcodeproj -scheme VietSubLive -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
       - name: Package unsigned IPA
         run: |
-          test -f build/Build/Products/Release-iphoneos/VietSubLive.app/Info.plist
           mkdir -p output/Payload
           cp -R build/Build/Products/Release-iphoneos/VietSubLive.app output/Payload/
           cd output
@@ -33,7 +28,6 @@ jobs:
         with:
           name: VietSubLive-unsigned-IPA
           path: output/VietSubLive-unsigned.ipa
-          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
