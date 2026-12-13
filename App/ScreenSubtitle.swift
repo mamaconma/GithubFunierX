@@ -26,9 +26,71 @@ final class SubtitleSurface: UIView {
     @Published var captureFresh = false
     @Published var lastOCR = ""
     @Published var receivedFrames = 0
+    @Published var autoRegion = true
+    @Published var manualRegion = CGRect(x:0.06,y:0.30,width:0.88,height:0.48)
+    @Published var detectedRegion: CGRect?
+    func updateRegion(_ value: CGRect) {
+        let w = min(1,max(0.10,value.width))
+        let h = min(1,max(0.045,value.height))
+        manualRegion = CGRect(x:min(1-w,max(0,value.minX)),y:min(1-h,max(0,value.minY)),width:w,height:h)
+    }
+    // Screen text is ranked by size, centrality and neighboring lines.
+    private func selectText(_ packet: ScreenTextPacket) -> String {
+        guard let lines = packet.lines else { return autoRegion ? packet.text : "" }
+        let valid = lines.filter { !$0.text.isEmpty && $0.rect.width > 0 && $0.rect.height > 0 }
+        var chosen: [ScreenOCRLine] = []
+        if !autoRegion {
+            chosen = valid.filter { line in
+                let intersection = line.rect.intersection(manualRegion)
+                return !intersection.isNull && intersection.width*intersection.height >= line.rect.width*line.rect.height*0.50
+            }
+        } else {
+            let candidates = valid.filter { line in
+                let r = line.rect
+                return r.midX >= 0.16 && r.midX <= 0.84 && r.midY >= 0.15 && r.midY <= 0.88 && r.height >= 0.010 && r.width >= 0.08
+            }
+            func score(_ l: ScreenOCRLine) -> CGFloat {
+                let r = l.rect
+                let x = max(0.12,1-abs(r.midX-0.5)*2.4)
+                let y = max(0.18,1-abs(r.midY-0.59)*1.7)
+                return r.height * (0.55 + min(r.width,0.75)) * x * y * CGFloat(max(0.25,l.confidence))
+            }
+            if let anchor = candidates.max(by:{ score($0) < score($1) }) {
+                chosen = [anchor]
+                // Join nearby lines with similar font height and aligned centers.
+                var changed = true
+                while changed && chosen.count < 8 {
+                    changed = false
+                    for line in candidates {
+                        if chosen.contains(where:{ $0.rect == line.rect && $0.text == line.text }) { continue }
+                        let r = line.rect
+                        let h = anchor.rect.height
+                        guard r.height >= h*0.55 && r.height <= h*1.8 else { continue }
+                        let adjacent = chosen.contains { item in
+                            let b = item.rect
+                            let verticalGap = max(0,max(r.minY-b.maxY,b.minY-r.maxY))
+                            let horizontalOverlap = min(r.maxX,b.maxX)-max(r.minX,b.minX)
+                            return verticalGap <= max(0.017,h*0.9) && (horizontalOverlap > min(r.width,b.width)*0.22 || abs(r.midX-b.midX) <= 0.15)
+                        }
+                        if adjacent { chosen.append(line); changed = true }
+                        if chosen.count >= 8 { break }
+                    }
+                }
+            }
+        }
+        if let first = chosen.first {
+            detectedRegion = chosen.dropFirst().reduce(first.rect) { $0.union($1.rect) }
+        } else { detectedRegion = nil }
+        let ordered = chosen.sorted {
+            if abs($0.rect.midY-$1.rect.midY) < min($0.rect.height,$1.rect.height)*0.35 { return $0.rect.minX < $1.rect.minX }
+            return $0.rect.midY < $1.rect.midY
+        }
+        var seen = Set<String>()
+        return ordered.map(\.text).filter { seen.insert($0).inserted }.joined(separator:"\n")
+    }
     @Published var signalStatus = "Chưa thấy extension khởi động"
     @Published var selfTest = "Chưa kiểm tra kênh truyền"
-    private var signalTokens: [Int32] = []
+    private var signalTokens: [BroadcastSignal.Observation] = []
     private var lastSignalTime = Date.distantPast
     private func observeSignals() {
         guard signalTokens.isEmpty else { return }
@@ -62,7 +124,7 @@ final class SubtitleSurface: UIView {
         if packet.timestamp != lastPacketTime {
             lastPacketTime = packet.timestamp
             receivedFrames = packet.frameCount ?? (receivedFrames + 1)
-            lastOCR = packet.text
+            lastOCR = selectText(packet)
         }
         captureFresh = receivedFrames > 0
         captureStatus = "\(receivedFrames) khung · \(packet.diagnostic ?? "Đã nhận dữ liệu")"
@@ -129,7 +191,7 @@ final class SubtitleSurface: UIView {
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) { completionHandler() }
 
     private func render() {
-        let w = 640, h = 180
+        let w = 640, h = 240
         let width = CGFloat(w), height = CGFloat(h)
         let size = CGSize(width:width,height:height)
         let format = UIGraphicsImageRendererFormat()
@@ -139,7 +201,7 @@ final class SubtitleSurface: UIView {
             ctx.fill(CGRect(origin:.zero,size:size))
             let paragraph = NSMutableParagraphStyle(); paragraph.alignment = .center; paragraph.lineBreakMode = .byWordWrapping
             let text = subtitle as NSString
-            var fontSize: CGFloat = 46
+            var fontSize: CGFloat = 48
             var attributes: [NSAttributedString.Key:Any] = [:]
             var bounds = CGRect.zero
             repeat {
@@ -179,7 +241,8 @@ final class SubtitleSurface: UIView {
         var previous = ""
         while !Task.isCancelled {
             if let packet = ScreenTextBridge.read(), Date().timeIntervalSince1970-packet.timestamp < 5, packet.frameCount != -1 {
-                let source = packet.text
+                let source = selectText(packet)
+                lastOCR = source
                 if source != previous {
                     if source.isEmpty { subtitle = ""; previous = "" }
                     else if let cached = cache[source] { subtitle = cached; previous = source }
@@ -235,6 +298,7 @@ struct ScreenSubtitleView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var pip = SubtitlePiP()
     @State private var config: TranslationSession.Configuration?
+    @State private var editRegion = false
     var body: some View {
         ScrollView {
             VStack(spacing:16) {
@@ -244,6 +308,15 @@ struct ScreenSubtitleView: View {
                 Label(pip.captureStatus,systemImage:pip.captureFresh ? "checkmark.circle.fill" : "exclamationmark.circle").font(.caption).foregroundStyle(pip.captureFresh ? Color.green : Color.orange)
                 Text(pip.signalStatus).font(.caption)
                 HStack { Text(pip.selfTest).font(.caption); Spacer(); Button("Kiểm tra kết nối") { pip.testConnection() }.buttonStyle(.bordered) }
+                Picker("Vùng dịch",selection:$pip.autoRegion) {
+                    Text("Auto chữ lớn").tag(true)
+                    Text("Chọn vùng").tag(false)
+                }.pickerStyle(.segmented)
+                if pip.autoRegion {
+                    Text("Ưu tiên chữ lớn gần giữa màn hình, tự ghép các dòng gần nhau.").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Button { editRegion = true } label: { Label("Chỉnh khung toàn màn hình",systemImage:"crop").frame(maxWidth:.infinity) }.buttonStyle(.borderedProminent)
+                }
                 Text("Kiểm tra OCR: 你好，欢迎回来").font(.headline)
                 if !pip.lastOCR.isEmpty { Text(pip.lastOCR).font(.caption).lineLimit(4).foregroundStyle(.secondary) }
                 Text("Chỉ mở PiP sau khi nhận được khung hình. Nếu extension không khởi động, kiểm tra chữ ký của extension và chọn VietSub Screen thay vì Ảnh.").font(.caption)
@@ -266,6 +339,29 @@ struct ScreenSubtitleView: View {
         .onAppear { pip.setup() }
         .onDisappear { pip.shutdown() }
         .interactiveDismissDisabled(pip.active)
+        .fullScreenCover(isPresented:$editRegion) { ScreenRegionEditor(pip:pip) }
         .translationTask(config) { session in await pip.translate(session) }
+    }
+}
+
+struct ScreenRegionEditor: View {
+    @ObservedObject var pip: SubtitlePiP
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                RegionFrame(region:pip.manualRegion,size:geo.size,editing:true,change:pip.updateRegion)
+                VStack {
+                    Text("Chọn vùng dịch").font(.title3.bold())
+                    Text("Kéo khung xanh hoặc 8 điểm để đổi vùng").font(.caption)
+                    Spacer()
+                    HStack {
+                        Button("Toàn màn hình") { pip.updateRegion(CGRect(x:0,y:0,width:1,height:1)) }.buttonStyle(.bordered)
+                        Button("Xong") { pip.autoRegion = false; dismiss() }.buttonStyle(.borderedProminent)
+                    }
+                }.padding(.top,60).padding(.bottom,45).padding(.horizontal,12)
+            }.frame(width:geo.size.width,height:geo.size.height)
+        }.ignoresSafeArea().preferredColorScheme(.dark)
     }
 }

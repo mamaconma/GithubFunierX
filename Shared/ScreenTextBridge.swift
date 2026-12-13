@@ -1,11 +1,21 @@
 import Foundation
 import Darwin
+import CoreFoundation
+import CoreGraphics
+
+struct ScreenOCRLine: Codable {
+    let text: String
+    // Vision coordinates converted to top-left normalized screen coordinates.
+    let rect: CGRect
+    let confidence: Float
+}
 
 struct ScreenTextPacket: Codable {
     let text: String
     let timestamp: TimeInterval
     var frameCount: Int? = nil
     var diagnostic: String? = nil
+    var lines: [ScreenOCRLine]? = nil
 }
 
 // In-memory UDP messages confined to IPv4 loopback. No App Group or remote server.
@@ -58,8 +68,8 @@ enum ScreenTextBridge {
         listener = nil
         lock.lock(); latest = nil; lock.unlock()
     }
-    static func write(_ text: String, frames: Int = 0, diagnostic: String = "") {
-        let packet = ScreenTextPacket(text:String(text.prefix(3500)),timestamp:Date().timeIntervalSince1970,frameCount:frames,diagnostic:diagnostic)
+    static func write(_ text: String, frames: Int = 0, diagnostic: String = "", lines: [ScreenOCRLine] = []) {
+        let packet = ScreenTextPacket(text:String(text.prefix(3500)),timestamp:Date().timeIntervalSince1970,frameCount:frames,diagnostic:diagnostic,lines:Array(lines.prefix(100)))
         guard let data = try? JSONEncoder().encode(packet), data.count < 32768 else { return }
         let fd = Darwin.socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP)
         guard fd >= 0 else { return }
@@ -80,16 +90,26 @@ enum ScreenTextBridge {
 }
 
 enum BroadcastSignal {
-    static let started = "vn.vietsublive.broadcast.started.v33"
-    static let frame = "vn.vietsublive.broadcast.frame.v33"
-    static let stopped = "vn.vietsublive.broadcast.stopped.v33"
-    static func post(_ name: String) { name.withCString { _ = notify_post($0) } }
-    static func observe(_ name: String, handler: @escaping () -> Void) -> Int32? {
-        var token: Int32 = 0
-        let status = name.withCString { ptr in
-            notify_register_dispatch(ptr,&token,DispatchQueue.main) { _ in handler() }
-        }
-        return status == 0 ? token : nil
+    static let started = "vn.vietsublive.broadcast.started.v34"
+    static let frame = "vn.vietsublive.broadcast.frame.v34"
+    static let stopped = "vn.vietsublive.broadcast.stopped.v34"
+    final class Observation {
+        let handler: () -> Void
+        init(_ handler: @escaping () -> Void) { self.handler = handler }
     }
-    static func cancel(_ token: Int32) { _ = notify_cancel(token) }
+    static func post(_ name: String) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),CFNotificationName(rawValue:name as CFString),nil,nil,true)
+    }
+    static func observe(_ name: String, handler: @escaping () -> Void) -> Observation? {
+        let observation = Observation(handler)
+        let pointer = Unmanaged.passUnretained(observation).toOpaque()
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),pointer,{ _, observer, _, _, _ in
+            guard let observer else { return }
+            Unmanaged<Observation>.fromOpaque(observer).takeUnretainedValue().handler()
+        },name as CFString,nil,.deliverImmediately)
+        return observation
+    }
+    static func cancel(_ token: Observation) {
+        CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(),Unmanaged.passUnretained(token).toOpaque())
+    }
 }
