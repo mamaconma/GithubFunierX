@@ -5,21 +5,54 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '1.0'
-    CURRENT_PROJECT_VERSION: '1'
+    MARKETING_VERSION: '3.0'
+    CURRENT_PROJECT_VERSION: '30'
     TARGETED_DEVICE_FAMILY: '1,2'
 targets:
   VietSubLive:
     type: application
     platform: iOS
-    sources: [App]
+    sources: [App, Shared]
+    dependencies:
+      - target: ScreenBroadcast
+        embed: true
+    info:
+      path: AppConfig/Info.plist
+      properties:
+        CFBundleDisplayName: VietSub Live
+        NSMicrophoneUsageDescription: 'Chỉ dùng micro khi bạn chủ động chọn chế độ nghe micro.'
+        NSSpeechRecognitionUsageDescription: 'Nhận diện lời thoại tiếng Trung để tạo phụ đề tiếng Việt.'
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes: [audio]
+    entitlements:
+      path: AppConfig/VietSubLive.entitlements
+      properties:
+        com.apple.security.application-groups: [group.vn.vietsublive.player]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: vn.vietsublive.player
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: VietSub Live
-        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 'Nhận diện lời thoại tiếng Trung để tạo phụ đề tiếng Việt.'
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: 'Chỉ dùng micro khi bạn chủ động chọn chế độ nghe micro.'
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     scheme: {}
+  ScreenBroadcast:
+    type: app-extension
+    platform: iOS
+    sources: [Broadcast, Shared]
+    info:
+      path: BroadcastConfig/Info.plist
+      properties:
+        CFBundleDisplayName: VietSub Screen
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    entitlements:
+      path: BroadcastConfig/ScreenBroadcast.entitlements
+      properties:
+        com.apple.security.application-groups: [group.vn.vietsublive.player]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.vietsublive.player.broadcast
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES

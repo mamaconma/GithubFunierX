@@ -814,6 +814,7 @@ struct ContentView: View {
     @StateObject private var player = Player()
     @Environment(\.scenePhase) private var phase
     @FocusState private var addressFocus: Bool
+    @State private var screenTranslation = false
     private func stackOffset(_ line: OCRLine, size: CGSize) -> CGFloat {
         let newer = player.lines.filter { $0.id != line.id && !$0.vietnamese.isEmpty && $0.seen > line.seen && $0.rect.intersects(line.rect) }
         return newer.reduce(CGFloat.zero) { total, next in
@@ -884,7 +885,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 2.5", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 3.0", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
@@ -907,6 +908,7 @@ struct ContentView: View {
                         Spacer()
                         if player.active { Text("\(player.frames) ảnh · \(player.packets) âm").font(.caption2).foregroundStyle(.secondary) }
                     }
+                    Button { player.stop(); screenTranslation = true } label: { Label("Dịch ứng dụng khác (PiP)", systemImage: "pip.enter").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
                     Text("OCR toàn màn hình · Không thu âm").font(.caption)
                     if player.mode != "audio" {
                         HStack {
@@ -936,6 +938,7 @@ struct ContentView: View {
                 }.frame(maxHeight: 420).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18)).padding(8)
             }
         }.background(Color.black).preferredColorScheme(.dark)
+        .sheet(isPresented: $screenTranslation) { ScreenSubtitleView() }
         .translationTask(player.config) { session in await player.translateLoop(session) }
         .onChange(of: phase) { _, new in
             if new == .background { player.suspendForBackground() }
