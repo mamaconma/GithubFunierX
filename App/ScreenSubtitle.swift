@@ -26,24 +26,50 @@ final class SubtitleSurface: UIView {
     @Published var captureFresh = false
     @Published var lastOCR = ""
     @Published var receivedFrames = 0
+    @Published var signalStatus = "Chưa thấy extension khởi động"
+    @Published var selfTest = "Chưa kiểm tra kênh truyền"
+    private var signalTokens: [Int32] = []
+    private var lastSignalTime = Date.distantPast
+    private func observeSignals() {
+        guard signalTokens.isEmpty else { return }
+        for name in [BroadcastSignal.started,BroadcastSignal.frame,BroadcastSignal.stopped] {
+            if let token = BroadcastSignal.observe(name,handler:{ [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if name == BroadcastSignal.stopped { self.signalStatus = "Extension đã dừng"; self.lastSignalTime = .distantPast }
+                    else { self.lastSignalTime = Date(); self.signalStatus = name == BroadcastSignal.frame ? "Extension đang nhận khung hình" : "Extension đã khởi động" }
+                }
+            }) { signalTokens.append(token) }
+        }
+    }
+    func testConnection() {
+        guard receiverReady else { selfTest = "Không mở được cổng nội bộ"; return }
+        ScreenTextBridge.write("",frames:-1,diagnostic:"self-test")
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds:350_000_000)
+            selfTest = ScreenTextBridge.read()?.diagnostic == "self-test" ? "Kênh nội bộ trong app: OK" : "Không nhận được gói thử hoặc đang có broadcast"
+        }
+    }
     private var lastPacketTime: TimeInterval = 0
     private var lastRendered = ""
     private func checkCapture() {
-        guard let packet = ScreenTextBridge.read(), abs(Date().timeIntervalSince1970-packet.timestamp) < 3 else {
+        guard let packet = ScreenTextBridge.read(), abs(Date().timeIntervalSince1970-packet.timestamp) < 5, packet.frameCount != -1, packet.diagnostic != "Đã dừng ghi màn hình" else {
             captureFresh = false
-            captureStatus = "Chưa nhận dữ liệu VietSub Screen"
+            captureStatus = Date().timeIntervalSince(lastSignalTime) < 5 ? "Extension đang chạy nhưng chưa nhận gói OCR" : "Chưa nhận dữ liệu VietSub Screen"
             return
         }
         captureFresh = true
         if packet.timestamp != lastPacketTime {
             lastPacketTime = packet.timestamp
-            receivedFrames += 1
+            receivedFrames = packet.frameCount ?? (receivedFrames + 1)
             lastOCR = packet.text
         }
-        captureStatus = "Đã nhận \(receivedFrames) lượt OCR · \(lastOCR.isEmpty ? "chưa thấy chữ Trung" : "có chữ Trung")"
+        captureFresh = receivedFrames > 0
+        captureStatus = "\(receivedFrames) khung · \(packet.diagnostic ?? "Đã nhận dữ liệu")"
     }
     func setup() {
         guard controller == nil else { return }
+        observeSignals()
         receiverReady = ScreenTextBridge.startReceiver()
         guard receiverReady else { status = "Không mở được kênh truyền nội bộ. Hãy đóng và mở lại chế độ PiP."; return }
         guard AVPictureInPictureController.isPictureInPictureSupported() else { status = "Thiết bị không hỗ trợ PiP."; return }
@@ -62,12 +88,13 @@ final class SubtitleSurface: UIView {
         c.requiresLinearPlayback = true
         controller = c
         render()
-        timer = Timer.scheduledTimer(withTimeInterval:0.25,repeats:true) { [weak self] _ in
+        timer = Timer(timeInterval:0.25,repeats:true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkCapture()
                 self?.render()
             }
         }
+        if let timer { RunLoop.main.add(timer,forMode:.common) }
     }
     func start() {
         guard languageReady else { status = "Hãy tải bộ dịch trước."; return }
@@ -88,6 +115,7 @@ final class SubtitleSurface: UIView {
         guard !active else { return }
         timer?.invalidate(); timer = nil; controller = nil
         ScreenTextBridge.stopReceiver()
+        signalTokens.forEach { BroadcastSignal.cancel($0) }; signalTokens.removeAll()
         receiverReady = false
         try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
     }
@@ -150,7 +178,7 @@ final class SubtitleSurface: UIView {
         var cache: [String:String] = [:]
         var previous = ""
         while !Task.isCancelled {
-            if let packet = ScreenTextBridge.read(), Date().timeIntervalSince1970-packet.timestamp < 3 {
+            if let packet = ScreenTextBridge.read(), Date().timeIntervalSince1970-packet.timestamp < 5, packet.frameCount != -1 {
                 let source = packet.text
                 if source != previous {
                     if source.isEmpty { subtitle = ""; previous = "" }
@@ -214,9 +242,11 @@ struct ScreenSubtitleView: View {
                 SubtitlePreview(surface:pip.surface).frame(height:130).background(Color.black).clipShape(RoundedRectangle(cornerRadius:12))
                 Text(pip.status).font(.subheadline)
                 Label(pip.captureStatus,systemImage:pip.captureFresh ? "checkmark.circle.fill" : "exclamationmark.circle").font(.caption).foregroundStyle(pip.captureFresh ? Color.green : Color.orange)
+                Text(pip.signalStatus).font(.caption)
+                HStack { Text(pip.selfTest).font(.caption); Spacer(); Button("Kiểm tra kết nối") { pip.testConnection() }.buttonStyle(.bordered) }
                 Text("Kiểm tra OCR: 你好，欢迎回来").font(.headline)
                 if !pip.lastOCR.isEmpty { Text(pip.lastOCR).font(.caption).lineLimit(4).foregroundStyle(.secondary) }
-                Text("Chỉ mở PiP sau khi có tín hiệu từ VietSub Screen.").font(.caption)
+                Text("Chỉ mở PiP sau khi nhận được khung hình. Nếu extension không khởi động, kiểm tra chữ ký của extension và chọn VietSub Screen thay vì Ảnh.").font(.caption)
                 if BroadcastPicker.extensionID == nil { Text("Không tìm thấy extension VietSub Screen trong IPA. Không xóa plugin khi ký.").foregroundStyle(.orange) }
                 Button("1. Tải bộ dịch Trung → Việt") {
                     if config == nil { config = .init(source:Locale.Language(identifier:"zh-Hans"),target:Locale.Language(identifier:"vi")) }

@@ -19,6 +19,10 @@ jobs:
           xcodebuild -project VietSubLive.xcodeproj -scheme VietSubLive -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build | tee build.log
       - name: Package unsigned IPA
         run: |
+          EXT="build/Build/Products/Release-iphoneos/VietSubLive.app/PlugIns/ScreenBroadcast.appex"
+          test -f "$EXT/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" "$EXT/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c "Print :NSExtension:RPBroadcastProcessMode" "$EXT/Info.plist")" = RPBroadcastProcessModeSampleBuffer
           mkdir -p output/Payload
           cp -R build/Build/Products/Release-iphoneos/VietSubLive.app output/Payload/
           cd output

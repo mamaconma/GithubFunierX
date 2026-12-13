@@ -4,6 +4,8 @@ import Darwin
 struct ScreenTextPacket: Codable {
     let text: String
     let timestamp: TimeInterval
+    var frameCount: Int? = nil
+    var diagnostic: String? = nil
 }
 
 // In-memory UDP messages confined to IPv4 loopback. No App Group or remote server.
@@ -56,8 +58,8 @@ enum ScreenTextBridge {
         listener = nil
         lock.lock(); latest = nil; lock.unlock()
     }
-    static func write(_ text: String) {
-        let packet = ScreenTextPacket(text:String(text.prefix(3500)),timestamp:Date().timeIntervalSince1970)
+    static func write(_ text: String, frames: Int = 0, diagnostic: String = "") {
+        let packet = ScreenTextPacket(text:String(text.prefix(3500)),timestamp:Date().timeIntervalSince1970,frameCount:frames,diagnostic:diagnostic)
         guard let data = try? JSONEncoder().encode(packet), data.count < 32768 else { return }
         let fd = Darwin.socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP)
         guard fd >= 0 else { return }
@@ -75,4 +77,19 @@ enum ScreenTextBridge {
         lock.lock(); defer { lock.unlock() }
         return latest
     }
+}
+
+enum BroadcastSignal {
+    static let started = "vn.vietsublive.broadcast.started.v33"
+    static let frame = "vn.vietsublive.broadcast.frame.v33"
+    static let stopped = "vn.vietsublive.broadcast.stopped.v33"
+    static func post(_ name: String) { name.withCString { _ = notify_post($0) } }
+    static func observe(_ name: String, handler: @escaping () -> Void) -> Int32? {
+        var token: Int32 = 0
+        let status = name.withCString { ptr in
+            notify_register_dispatch(ptr,&token,DispatchQueue.main) { _ in handler() }
+        }
+        return status == 0 ? token : nil
+    }
+    static func cancel(_ token: Int32) { _ = notify_cancel(token) }
 }
