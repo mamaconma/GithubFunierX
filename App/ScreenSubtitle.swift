@@ -18,12 +18,30 @@ final class SubtitleSurface: UIView {
     private var timebase: CMTimebase?
     @Published var status = "Tải bộ dịch rồi bật ghi màn hình."
     @Published var active = false
-    @Published var subtitle = "VietSub Live"
+    @Published var subtitle = "Chưa có dữ liệu ghi màn hình"
     @Published var languageReady = false
     @Published var readable = false
     @Published var captureStatus = "Chưa nhận dữ liệu ghi màn hình"
     @Published var receiverReady = false
+    @Published var captureFresh = false
+    @Published var lastOCR = ""
+    @Published var receivedFrames = 0
+    private var lastPacketTime: TimeInterval = 0
     private var lastRendered = ""
+    private func checkCapture() {
+        guard let packet = ScreenTextBridge.read(), abs(Date().timeIntervalSince1970-packet.timestamp) < 3 else {
+            captureFresh = false
+            captureStatus = "Chưa nhận dữ liệu VietSub Screen"
+            return
+        }
+        captureFresh = true
+        if packet.timestamp != lastPacketTime {
+            lastPacketTime = packet.timestamp
+            receivedFrames += 1
+            lastOCR = packet.text
+        }
+        captureStatus = "Đã nhận \(receivedFrames) lượt OCR · \(lastOCR.isEmpty ? "chưa thấy chữ Trung" : "có chữ Trung")"
+    }
     func setup() {
         guard controller == nil else { return }
         receiverReady = ScreenTextBridge.startReceiver()
@@ -45,12 +63,17 @@ final class SubtitleSurface: UIView {
         controller = c
         render()
         timer = Timer.scheduledTimer(withTimeInterval:0.25,repeats:true) { [weak self] _ in
-            Task { @MainActor in self?.render() }
+            Task { @MainActor in
+                self?.checkCapture()
+                self?.render()
+            }
         }
     }
     func start() {
         guard languageReady else { status = "Hãy tải bộ dịch trước."; return }
         guard receiverReady else { status = "Kênh truyền nội bộ chưa sẵn sàng."; return }
+        checkCapture()
+        guard captureFresh else { status = "Bật truyền màn hình VietSub Screen trước. Chờ nhận dữ liệu OCR."; return }
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback,mode:.default,options:[.mixWithOthers])
@@ -78,7 +101,7 @@ final class SubtitleSurface: UIView {
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) { completionHandler() }
 
     private func render() {
-        let w = 640, h = 240
+        let w = 640, h = 180
         let width = CGFloat(w), height = CGFloat(h)
         let size = CGSize(width:width,height:height)
         let format = UIGraphicsImageRendererFormat()
@@ -128,7 +151,6 @@ final class SubtitleSurface: UIView {
         var previous = ""
         while !Task.isCancelled {
             if let packet = ScreenTextBridge.read(), Date().timeIntervalSince1970-packet.timestamp < 3 {
-                captureStatus = "Đã kết nối ghi màn hình"
                 let source = packet.text
                 if source != previous {
                     if source.isEmpty { subtitle = ""; previous = "" }
@@ -145,8 +167,7 @@ final class SubtitleSurface: UIView {
                     }
                 }
             } else {
-                captureStatus = "Chưa nhận dữ liệu ghi màn hình"
-                if !previous.isEmpty { previous = ""; subtitle = "" }
+                if !previous.isEmpty { previous = ""; subtitle = "Mất tín hiệu ghi màn hình" }
             }
             try? await Task.sleep(nanoseconds:180_000_000)
         }
@@ -192,7 +213,10 @@ struct ScreenSubtitleView: View {
                 Text("Dịch màn hình · PiP").font(.title2.bold())
                 SubtitlePreview(surface:pip.surface).frame(height:130).background(Color.black).clipShape(RoundedRectangle(cornerRadius:12))
                 Text(pip.status).font(.subheadline)
-                Text(pip.captureStatus).font(.caption).foregroundStyle(.secondary)
+                Label(pip.captureStatus,systemImage:pip.captureFresh ? "checkmark.circle.fill" : "exclamationmark.circle").font(.caption).foregroundStyle(pip.captureFresh ? Color.green : Color.orange)
+                Text("Kiểm tra OCR: 你好，欢迎回来").font(.headline)
+                if !pip.lastOCR.isEmpty { Text(pip.lastOCR).font(.caption).lineLimit(4).foregroundStyle(.secondary) }
+                Text("Chỉ mở PiP sau khi có tín hiệu từ VietSub Screen.").font(.caption)
                 if BroadcastPicker.extensionID == nil { Text("Không tìm thấy extension VietSub Screen trong IPA. Không xóa plugin khi ký.").foregroundStyle(.orange) }
                 Button("1. Tải bộ dịch Trung → Việt") {
                     if config == nil { config = .init(source:Locale.Language(identifier:"zh-Hans"),target:Locale.Language(identifier:"vi")) }
@@ -202,9 +226,9 @@ struct ScreenSubtitleView: View {
                 Text("Nếu không thấy VietSub Screen: mở Trung tâm điều khiển, nhấn giữ nút Ghi màn hình.").font(.caption).foregroundStyle(.secondary)
                 Button(pip.active ? "Tắt cửa sổ PiP" : "3. Mở cửa sổ dịch nổi") {
                     if pip.active { pip.stop() } else { pip.start() }
-                }.buttonStyle(.borderedProminent).disabled(!pip.languageReady)
+                }.buttonStyle(.borderedProminent).disabled(!pip.active && (!pip.languageReady || !pip.captureFresh))
                 Toggle("Nền tối dễ đọc",isOn:$pip.readable)
-                Text("Mở app phim sau khi PiP xuất hiện. Không thu âm, không điều khiển phim. iOS có thể hiển thị nền đen hoặc nút hệ thống khi chạm vào PiP.").font(.caption).foregroundStyle(.secondary)
+                Text("Mở app phim sau khi PiP xuất hiện. Không thu âm, không điều khiển phim. PiP hệ thống có thể vẫn có nền đen; không thể bảo đảm trong suốt. Kéo cửa sổ về vị trí ít che phim.").font(.caption).foregroundStyle(.secondary)
                 Text("Khi xem xong, tắt ghi màn hình trong Trung tâm điều khiển.").font(.caption)
                 Button("Quay lại dịch website") { dismiss() }.disabled(pip.active)
             }.padding(20)

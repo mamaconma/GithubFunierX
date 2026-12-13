@@ -885,7 +885,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                 VStack(spacing: 8) {
                     HStack {
-                        Label("VietSub Live 3.1", systemImage: "captions.bubble.fill").font(.headline)
+                        Label("VietSub Live 3.2", systemImage: "captions.bubble.fill").font(.headline)
                         Spacer()
                         Button { player.hideControls = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44) }
                     }
