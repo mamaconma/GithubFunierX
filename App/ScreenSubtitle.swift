@@ -21,9 +21,13 @@ final class SubtitleSurface: UIView {
     @Published var subtitle = "VietSub Live"
     @Published var languageReady = false
     @Published var readable = false
+    @Published var captureStatus = "Chưa nhận dữ liệu ghi màn hình"
+    @Published var receiverReady = false
     private var lastRendered = ""
     func setup() {
         guard controller == nil else { return }
+        receiverReady = ScreenTextBridge.startReceiver()
+        guard receiverReady else { status = "Không mở được kênh truyền nội bộ. Hãy đóng và mở lại chế độ PiP."; return }
         guard AVPictureInPictureController.isPictureInPictureSupported() else { status = "Thiết bị không hỗ trợ PiP."; return }
         surface.backgroundColor = .clear
         surface.display.videoGravity = .resizeAspect
@@ -46,7 +50,7 @@ final class SubtitleSurface: UIView {
     }
     func start() {
         guard languageReady else { status = "Hãy tải bộ dịch trước."; return }
-        guard ScreenTextBridge.url != nil else { status = "Thiếu quyền App Group. Kiểm tra chữ ký IPA."; return }
+        guard receiverReady else { status = "Kênh truyền nội bộ chưa sẵn sàng."; return }
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback,mode:.default,options:[.mixWithOthers])
@@ -60,6 +64,8 @@ final class SubtitleSurface: UIView {
     func shutdown() {
         guard !active else { return }
         timer?.invalidate(); timer = nil; controller = nil
+        ScreenTextBridge.stopReceiver()
+        receiverReady = false
         try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
     }
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) { active = true; status = "PiP đang chạy. Mở app phim." }
@@ -95,8 +101,8 @@ final class SubtitleSurface: UIView {
         }
         guard let cg = image.cgImage else { return }
         var pixel: CVPixelBuffer?
-        let attrs = [kCVPixelBufferCGImageCompatibilityKey:true,kCVPixelBufferCGBitmapContextCompatibilityKey:true] as CFDictionary
-        guard CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_32BGRA,attrs,&pixel) == kCVReturnSuccess, let pixel else { return }
+        let attrs = [kCVPixelBufferCGImageCompatibilityKey as String:true,kCVPixelBufferCGBitmapContextCompatibilityKey as String:true,kCVPixelBufferIOSurfacePropertiesKey as String:[:] as [String:Any]] as [String:Any]
+        guard CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_32BGRA,attrs as CFDictionary,&pixel) == kCVReturnSuccess, let pixel else { return }
         CVPixelBufferLockBaseAddress(pixel,[])
         if let context = CGContext(data:CVPixelBufferGetBaseAddress(pixel),width:w,height:h,bitsPerComponent:8,bytesPerRow:CVPixelBufferGetBytesPerRow(pixel),space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) {
             context.clear(CGRect(origin:.zero,size:size))
@@ -122,6 +128,7 @@ final class SubtitleSurface: UIView {
         var previous = ""
         while !Task.isCancelled {
             if let packet = ScreenTextBridge.read(), Date().timeIntervalSince1970-packet.timestamp < 3 {
+                captureStatus = "Đã kết nối ghi màn hình"
                 let source = packet.text
                 if source != previous {
                     if source.isEmpty { subtitle = ""; previous = "" }
@@ -137,7 +144,10 @@ final class SubtitleSurface: UIView {
                         } catch { status = "Lỗi dịch: \(error.localizedDescription)" }
                     }
                 }
-            } else if !previous.isEmpty { previous = ""; subtitle = "" }
+            } else {
+                captureStatus = "Chưa nhận dữ liệu ghi màn hình"
+                if !previous.isEmpty { previous = ""; subtitle = "" }
+            }
             try? await Task.sleep(nanoseconds:180_000_000)
         }
     }
@@ -149,9 +159,24 @@ struct SubtitlePreview: UIViewRepresentable {
     func updateUIView(_ uiView: SubtitleSurface, context: Context) {}
 }
 struct BroadcastPicker: UIViewRepresentable {
+    static var extensionID: String? {
+        guard let url = Bundle.main.builtInPlugInsURL,
+              let entries = try? FileManager.default.contentsOfDirectory(at:url,includingPropertiesForKeys:nil) else { return nil }
+        for entry in entries where entry.pathExtension == "appex" {
+            guard let bundle = Bundle(url:entry),
+                  let info = bundle.infoDictionary?["NSExtension"] as? [String:Any],
+                  info["NSExtensionPointIdentifier"] as? String == "com.apple.broadcast-services-upload" else { continue }
+            return bundle.bundleIdentifier
+        }
+        return nil
+    }
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let picker = RPSystemBroadcastPickerView(frame:.zero)
-        picker.preferredExtension = Bundle.main.bundleIdentifier.map { $0 + ".broadcast" }
+        let picker = RPSystemBroadcastPickerView(frame:CGRect(x:0,y:0,width:60,height:60))
+        picker.preferredExtension = Self.extensionID
+        picker.backgroundColor = .white
+        picker.layer.cornerRadius = 12
+        picker.tintColor = .black
+        for case let button as UIButton in picker.subviews { button.tintColor = .black }
         picker.showsMicrophoneButton = false
         return picker
     }
@@ -167,12 +192,14 @@ struct ScreenSubtitleView: View {
                 Text("Dịch màn hình · PiP").font(.title2.bold())
                 SubtitlePreview(surface:pip.surface).frame(height:130).background(Color.black).clipShape(RoundedRectangle(cornerRadius:12))
                 Text(pip.status).font(.subheadline)
-                if ScreenTextBridge.url == nil { Text("App Group chưa được cấp. Bản ký phải giữ quyền của cả app và extension.").foregroundStyle(.orange) }
+                Text(pip.captureStatus).font(.caption).foregroundStyle(.secondary)
+                if BroadcastPicker.extensionID == nil { Text("Không tìm thấy extension VietSub Screen trong IPA. Không xóa plugin khi ký.").foregroundStyle(.orange) }
                 Button("1. Tải bộ dịch Trung → Việt") {
                     if config == nil { config = .init(source:Locale.Language(identifier:"zh-Hans"),target:Locale.Language(identifier:"vi")) }
                     else { config?.invalidate() }
                 }.buttonStyle(.borderedProminent)
-                HStack { Text("2. Bật ghi màn hình"); Spacer(); BroadcastPicker().frame(width:52,height:52) }
+                HStack { VStack(alignment:.leading) { Text("2. Bật ghi màn hình"); Text("Bấm nút tròn → VietSub Screen → Bắt đầu truyền").font(.caption).foregroundStyle(.secondary) }; Spacer(); BroadcastPicker().frame(width:60,height:60) }
+                Text("Nếu không thấy VietSub Screen: mở Trung tâm điều khiển, nhấn giữ nút Ghi màn hình.").font(.caption).foregroundStyle(.secondary)
                 Button(pip.active ? "Tắt cửa sổ PiP" : "3. Mở cửa sổ dịch nổi") {
                     if pip.active { pip.stop() } else { pip.start() }
                 }.buttonStyle(.borderedProminent).disabled(!pip.languageReady)

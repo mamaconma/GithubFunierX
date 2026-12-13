@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: '5.0'
-    MARKETING_VERSION: '3.0'
-    CURRENT_PROJECT_VERSION: '30'
+    MARKETING_VERSION: '3.1'
+    CURRENT_PROJECT_VERSION: '31'
     TARGETED_DEVICE_FAMILY: '1,2'
 targets:
   VietSubLive:
@@ -26,10 +26,6 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UIBackgroundModes: [audio]
-    entitlements:
-      path: AppConfig/VietSubLive.entitlements
-      properties:
-        com.apple.security.application-groups: [group.vn.vietsublive.player]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: vn.vietsublive.player
@@ -47,10 +43,6 @@ targets:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
           RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
-    entitlements:
-      path: BroadcastConfig/ScreenBroadcast.entitlements
-      properties:
-        com.apple.security.application-groups: [group.vn.vietsublive.player]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: vn.vietsublive.player.broadcast

@@ -1,20 +1,78 @@
 import Foundation
+import Darwin
 
 struct ScreenTextPacket: Codable {
     let text: String
     let timestamp: TimeInterval
 }
+
+// In-memory UDP messages confined to IPv4 loopback. No App Group or remote server.
 enum ScreenTextBridge {
-    static let group = "group.vn.vietsublive.player"
-    static var url: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)?.appendingPathComponent("screen-text.json")
+    private static let port: UInt16 = 49271
+    private static let lock = NSLock()
+    private static var latest: ScreenTextPacket?
+    private static var listener: DispatchSourceRead?
+    private static let queue = DispatchQueue(label:"vn.vietsublive.loopback")
+    private static func address() -> sockaddr_in {
+        var value = sockaddr_in()
+        value.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        value.sin_family = sa_family_t(AF_INET)
+        value.sin_port = port.bigEndian
+        value.sin_addr = in_addr(s_addr:inet_addr("127.0.0.1"))
+        return value
+    }
+    static func startReceiver() -> Bool {
+        if listener != nil { return true }
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return false }
+        var local = address()
+        let result = withUnsafePointer(to:&local) { p in
+            p.withMemoryRebound(to:sockaddr.self,capacity:1) {
+                Darwin.bind(fd,$0,socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { Darwin.close(fd); return false }
+        let source = DispatchSource.makeReadSource(fileDescriptor:fd,queue:queue)
+        source.setEventHandler {
+            var bytes = [UInt8](repeating:0,count:32768)
+            while true {
+                let count = bytes.withUnsafeMutableBytes { buffer in
+                    Darwin.recv(fd,buffer.baseAddress,buffer.count,MSG_DONTWAIT)
+                }
+                if count <= 0 { break }
+                if let packet = try? JSONDecoder().decode(ScreenTextPacket.self,from:Data(bytes.prefix(count))),
+                   abs(Date().timeIntervalSince1970-packet.timestamp) < 5 {
+                    lock.lock(); latest = packet; lock.unlock()
+                }
+            }
+        }
+        source.setCancelHandler { _ = Darwin.close(fd) }
+        listener = source
+        source.resume()
+        return true
+    }
+    static func stopReceiver() {
+        listener?.cancel()
+        listener = nil
+        lock.lock(); latest = nil; lock.unlock()
     }
     static func write(_ text: String) {
-        guard let url, let data = try? JSONEncoder().encode(ScreenTextPacket(text:text,timestamp:Date().timeIntervalSince1970)) else { return }
-        try? data.write(to:url,options:.atomic)
+        let packet = ScreenTextPacket(text:String(text.prefix(3500)),timestamp:Date().timeIntervalSince1970)
+        guard let data = try? JSONEncoder().encode(packet), data.count < 32768 else { return }
+        let fd = Darwin.socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        var target = address()
+        _ = data.withUnsafeBytes { bytes in
+            withUnsafePointer(to:&target) { p in
+                p.withMemoryRebound(to:sockaddr.self,capacity:1) {
+                    Darwin.sendto(fd,bytes.baseAddress,bytes.count,0,$0,socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
     }
     static func read() -> ScreenTextPacket? {
-        guard let url, let data = try? Data(contentsOf:url) else { return nil }
-        return try? JSONDecoder().decode(ScreenTextPacket.self,from:data)
+        lock.lock(); defer { lock.unlock() }
+        return latest
     }
 }

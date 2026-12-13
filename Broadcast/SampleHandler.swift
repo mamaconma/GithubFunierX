@@ -8,10 +8,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var lastScan = Date.distantPast
     private var rotationPass = 0
     override func broadcastStarted(withSetupInfo setupInfo: [String : NSObject]?) {
-        guard ScreenTextBridge.url != nil else {
-            finishBroadcastWithError(NSError(domain:"VietSubLive",code:1,userInfo:[NSLocalizedDescriptionKey:"App Group chưa được cấp khi ký IPA."]))
-            return
-        }
         ScreenTextBridge.write("")
     }
     override func broadcastPaused() { ScreenTextBridge.write("") }
