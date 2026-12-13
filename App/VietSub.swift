@@ -787,6 +787,7 @@ struct RegionFrame: View {
 struct TranslatedGlyphLine: View {
     let line: OCRLine
     let size: CGSize
+    var offsetY: CGFloat = 0
     var body: some View {
         let vertical = abs(line.angle) == 90
         let height = max(8, vertical ? line.rect.width*size.width : line.rect.height*size.height)
@@ -805,7 +806,7 @@ struct TranslatedGlyphLine: View {
             .shadow(color:.black,radius:0.8,x:-1,y:-1)
             .frame(width:width)
             .rotationEffect(.degrees(line.angle))
-            .position(x:x,y:line.rect.midY*size.height)
+            .position(x:x,y:line.rect.midY*size.height-offsetY)
             .allowsHitTesting(false)
     }
 }
@@ -835,7 +836,7 @@ struct ContentView: View {
                                         .offset(y:-max(32,line.rect.height*geo.size.height*2.5))
                                 }
                             }
-                            ForEach(player.lines, id: \.id) { (line: OCRLine) in
+                            ForEach(player.lines) { line in
                                 if player.overlayText {
                                     if !player.scanning, player.maskChinese, !line.vietnamese.isEmpty, let patch = line.patch {
                                         Image(decorative: patch, scale: 1, orientation: .up)
